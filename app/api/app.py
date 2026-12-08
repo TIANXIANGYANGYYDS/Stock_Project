@@ -20,6 +20,7 @@ from app.api.routers import (
     sentiment,
     stats,
     stocks,
+    xauusd,
 )
 from app.crawlers.realtime_market_crawler import RealtimeMarketCrawler
 from app.core.config import get_settings
@@ -78,4 +79,5 @@ def create_app() -> FastAPI:
     app.include_router(creators.router)
     app.include_router(stats.router)
     app.include_router(quant.router)
+    app.include_router(xauusd.router)
     return app
