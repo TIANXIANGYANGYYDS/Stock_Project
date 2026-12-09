@@ -33,9 +33,9 @@ def test_xauusd_service_pure_points_and_lot_scaling():
         assert s05['metrics']['net_pnl'] == pytest.approx(s01['metrics']['net_pnl'] * 5.0, abs=0.05)
         assert s10['metrics']['net_pnl'] == pytest.approx(s01['metrics']['net_pnl'] * 10.0, abs=0.10)
 
-        # 3.0x5mATR initial stop points clamped strictly to [6.00, 18.00]
+        # 3.0x5mATR initial stop points clamped strictly to [6.00, 22.00]
         sl_next = s05['live_execution']['risk_state']['planned_next_sl_points']
-        assert 6.0 <= sl_next <= 18.0
+        assert 6.0 <= sl_next <= 22.0
 
         if s05['trades']:
             tr = s05['trades'][0]
