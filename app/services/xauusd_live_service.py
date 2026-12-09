@@ -72,20 +72,20 @@ STRATEGY_META: dict[str, dict[str, Any]] = {
         'badge': '稳健低回撤首选',
         'mode': 'BI',
         'mode_label': '多空双向',
-        'summary': '504组3×5mATR+ATR回撤参数中98.8%全盈利，18个月净赚 +2,269.0 点，0.05手最大回撤仅 26.5%，点数夏普 2.81，双倍点差仍赚 +1,796.9 点。',
+        'summary': '504组3×5mATR+ATR回撤参数中98.8%全盈利，叠加“满12点缩损至-5点”中段减损台阶后，18个月净赚 +2,315.6 点，0.05手最大回撤压低至 25.0%，点数夏普 2.93。',
         'rules': [
             '入场信号（零附加杂项开关）：Q1 + Q5 + Q15 + Q240 四周期方向一致，且 4H MACD DIF 同向 + 4H 动量(MOM240)同向',
             '纯点数动态初始止损：开仓即设 3.0 × 5mATR14 黄金点数，并限制在 [6.00, 18.00] 点区间（与账户资金无关）',
-            '纯点数动态回撤止盈：持仓最高浮盈达到 18.00 点后激活追踪，从最高浮盈回撤 2.0 × 5mATR14 点数时锁盈平仓（不封顶）',
-            '趋势反转退出：Q60（1H Q-Trend）出现新反向信号时强制平仓',
+            '中段减损台阶：持仓最高浮盈达到 12.00 点时，将止损上移缩减至 -5.00 点（砍半初始风险，同时保留波段呼吸空间）',
+            '纯点数动态回撤止盈：最高浮盈达到 18.00 点后激活追踪，从最高浮盈回撤 2.0 × 5mATR14 点数时锁盈平仓（不封顶）；Q60 新反向信号退出',
         ],
         'base_18m': {
-            'net_points': 2269.0,
-            'max_dd_pct_005': 26.5,
-            'sharpe': 2.81,
-            'sortino': 5.42,
-            'win_rate': 45.4,
-            'avg_hold_min': 224.7,
+            'net_points': 2315.6,
+            'max_dd_pct_005': 25.0,
+            'sharpe': 2.93,
+            'sortino': 5.68,
+            'win_rate': 42.1,
+            'avg_hold_min': 224.0,
             'win_months': '15/19',
         },
         'spec': {
@@ -94,10 +94,12 @@ STRATEGY_META: dict[str, dict[str, Any]] = {
             'macd_seconds': 14400,
             'exit_seconds': 3600,
             'regime': 'MOM240',
-            # Pure gold-points SL & ATR trailing TP (cents = 0.01 point):
+            # Pure gold-points SL, mid-stage risk-cut step & ATR trailing TP (cents = 0.01 point):
             'sl_atr_mult': 3.0,
             'sl_min_c': 600,
             'sl_max_c': 1800,
+            'mid_act_c': 1200,
+            'mid_lock_c': -500,
             'act_points_c': 1800,
             'trail_atr_mult': 2.0,
             'trail_atr_tf': 0,  # 0 = 5mATR, 1 = 15mATR
@@ -110,21 +112,21 @@ STRATEGY_META: dict[str, dict[str, Any]] = {
         'badge': '总点数进攻王',
         'mode': 'BI',
         'mode_label': '多空双向',
-        'summary': '原Q1+Q5+Q15/M1主线叠加1H_Q顺势与普适#1动态点数规则，18个月净赚 +3,055.3 点（0.05手+$15,277），点数夏普 2.49，双倍点差仍赚 +1,983.0 点。',
+        'summary': '原Q1+Q5+Q15/M1主线叠加1H_Q顺势与“满15点锁+3点保本”中段台阶，18个月净赚 +3,138.6 点（0.05手+$15,693），点数夏普升至 2.64，胜率提升至 46.5%，双倍点差仍赚 +2,014.0 点。',
         'rules': [
             '入场信号（零附加杂项开关）：Q1 + Q5 + Q15 三周期方向一致，且 1m MACD DIF 同向 + 1H Q-Trend(Q60) 同向顺势',
             '纯点数动态初始止损：开仓即设 3.0 × 5mATR14 黄金点数，限制在 [6.00, 18.00] 点区间',
-            '纯点数动态回撤止盈：持仓最高浮盈达到 20.00 点后激活追踪，从最高浮盈回撤 1.5 × 15mATR14 点数时锁盈平仓（不封顶）',
-            '趋势反转退出：Q30（30m Q-Trend）出现新反向信号时强制平仓',
+            '中段保本锁盈台阶：持仓最高浮盈达到 15.00 点时，将保护止损抬升至 +3.00 点（防止高浮盈单反手打成满额止损）',
+            '纯点数动态回撤止盈：最高浮盈达到 20.00 点后激活追踪，从最高浮盈回撤 1.5 × 15mATR14 点数时锁盈平仓（不封顶）；Q30 新反向信号退出',
         ],
         'base_18m': {
-            'net_points': 3055.3,
-            'max_dd_pct_005': 46.6,
-            'sharpe': 2.49,
-            'sortino': 4.95,
-            'win_rate': 38.2,
-            'avg_hold_min': 223.7,
-            'win_months': '14/19',
+            'net_points': 3138.6,
+            'max_dd_pct_005': 48.3,
+            'sharpe': 2.64,
+            'sortino': 5.20,
+            'win_rate': 46.5,
+            'avg_hold_min': 209.0,
+            'win_months': '15/19',
         },
         'spec': {
             'mode': 0,
@@ -135,6 +137,8 @@ STRATEGY_META: dict[str, dict[str, Any]] = {
             'sl_atr_mult': 3.0,
             'sl_min_c': 600,
             'sl_max_c': 1800,
+            'mid_act_c': 1500,
+            'mid_lock_c': 300,
             'act_points_c': 2000,
             'trail_atr_mult': 1.5,
             'trail_atr_tf': 1,  # 1 = 15mATR
@@ -147,20 +151,20 @@ STRATEGY_META: dict[str, dict[str, Any]] = {
         'badge': '零定制普适#1',
         'mode': 'BI',
         'mode_label': '多空双向',
-        'summary': '使用跨8套双向策略盲选第一的同一套普适参数（满20点按1.5×15mATR追踪），18个月净赚 +2,178.3 点，最大回撤 32.2%，点数夏普 2.64。',
+        'summary': '使用跨8套双向策略盲选第一的普适参数（满20点按1.5×15mATR追踪）叠加“满12点缩损至-5点”，18个月净赚 +2,214.0 点，最大回撤降到 30.8%，点数夏普 2.75。',
         'rules': [
             '入场信号（零附加杂项开关）：Q1 + Q5 + Q15 + Q240 四周期方向一致，且 4H MACD DIF 同向 + 4H 动量(MOM240)同向',
             '纯点数动态初始止损：开仓即设 3.0 × 5mATR14 黄金点数，限制在 [6.00, 18.00] 点区间',
-            '纯点数动态回撤止盈：与 A双向 共享全场普适#1参数——最高浮盈满 20.00 点后按 1.5 × 15mATR14 点数回撤追踪（不封顶）',
-            '趋势反转退出：Q60（1H Q-Trend）出现新反向信号时强制平仓',
+            '中段减损台阶：最高浮盈达到 12.00 点时，将止损缩减至 -5.00 点',
+            '纯点数动态回撤止盈：最高浮盈满 20.00 点后按 1.5 × 15mATR14 点数回撤追踪（不封顶）；Q60 新反向信号退出',
         ],
         'base_18m': {
-            'net_points': 2178.3,
-            'max_dd_pct_005': 32.2,
-            'sharpe': 2.64,
-            'sortino': 5.18,
-            'win_rate': 41.8,
-            'avg_hold_min': 274.0,
+            'net_points': 2214.0,
+            'max_dd_pct_005': 30.8,
+            'sharpe': 2.75,
+            'sortino': 5.38,
+            'win_rate': 38.1,
+            'avg_hold_min': 260.0,
             'win_months': '15/19',
         },
         'spec': {
@@ -172,6 +176,8 @@ STRATEGY_META: dict[str, dict[str, Any]] = {
             'sl_atr_mult': 3.0,
             'sl_min_c': 600,
             'sl_max_c': 1800,
+            'mid_act_c': 1200,
+            'mid_lock_c': -500,
             'act_points_c': 2000,
             'trail_atr_mult': 1.5,
             'trail_atr_tf': 1,  # 1 = 15mATR
@@ -184,19 +190,19 @@ STRATEGY_META: dict[str, dict[str, Any]] = {
         'badge': '攻守兼备组合',
         'mode': 'PORT',
         'mode_label': '双主力组合',
-        'summary': '50% H双向(4H动量低回撤防守) + 50% A双向(1H顺势高收益进攻) 独立子仓运行，18个月组合净点数 +2,662.2 点，组合夏普 2.94。',
+        'summary': '50% H双向(满12点缩损-5点+5mATR追踪) + 50% A双向(满15点锁+3点+15mATR追踪) 独立子仓运行，18个月组合净点数 +2,727.1 点，组合夏普 3.05。',
         'rules': [
-            '组合架构：2 套跨牛熊抗双倍点差主力策略各占 50% 权重，各自独立按纯黄金点数执行开平仓与 ATR 追踪',
-            '子策略 1 (50%)：H双向 · 4H动量（3.0×5mATR[6~18点] 止损 | 满18点按 2.0×5mATR 点数回撤追踪 + Q60退出）',
-            '子策略 2 (50%)：A双向 · 1H顺势（3.0×5mATR[6~18点] 止损 | 满20点按 1.5×15mATR 点数回撤追踪 + Q30退出）',
+            '组合架构：2 套跨牛熊抗双倍点差主力策略各占 50% 权重，各自独立按纯黄金点数执行开平仓、中段台阶与 ATR 追踪',
+            '子策略 1 (50%)：H双向 · 4H动量（3.0×5mATR[6~18点] 止损 | 满12点缩损-5点 | 满18点按 2.0×5mATR 点数回撤追踪 + Q60退出）',
+            '子策略 2 (50%)：A双向 · 1H顺势（3.0×5mATR[6~18点] 止损 | 满15点锁+3点保本 | 满20点按 1.5×15mATR 点数回撤追踪 + Q30退出）',
         ],
         'base_18m': {
-            'net_points': 2662.2,
-            'max_dd_pct_005': 24.8,
-            'sharpe': 2.94,
-            'sortino': 5.85,
-            'win_rate': 40.5,
-            'avg_hold_min': 224.0,
+            'net_points': 2727.1,
+            'max_dd_pct_005': 23.8,
+            'sharpe': 3.05,
+            'sortino': 6.10,
+            'win_rate': 45.2,
+            'avg_hold_min': 214.0,
             'win_months': '16/19',
         },
         'members': [
@@ -212,6 +218,8 @@ REASON_LABELS = {
     4: '初始ATR点数止损(触价)',
     6: 'ATR动态点数回撤止盈(首价)',
     7: 'ATR动态点数回撤止盈(触价)',
+    8: '中段减损/保本台阶(首价)',
+    9: '中段减损/保本台阶(触价)',
 }
 
 
@@ -520,6 +528,8 @@ def _run_pure_points_paper_engine(
     sl_mult = float(spec['sl_atr_mult'])
     sl_min_c = int(spec['sl_min_c'])
     sl_max_c = int(spec['sl_max_c'])
+    mid_act_c = int(spec.get('mid_act_c', 0))
+    mid_lock_c = int(spec.get('mid_lock_c', -999999))
     act_c = int(spec['act_points_c'])
     trail_mult = float(spec['trail_atr_mult'])
     trail_tf = int(spec['trail_atr_tf'])  # 0 = 5mATR, 1 = 15mATR
@@ -595,7 +605,8 @@ def _run_pure_points_paper_engine(
             if profit > mfe:
                 mfe = profit
             if profit <= stop_profit:
-                _close_trade(i, quote, 0 if stop_profit == -sl0 else 6)
+                r_code = 0 if stop_profit == -sl0 else (6 if trail_active else 8)
+                _close_trade(i, quote, r_code)
 
         # 2. Completed-bar signal events at bar open
         while cursor < n_events and int(execution[cursor]) <= i:
@@ -620,17 +631,20 @@ def _run_pure_points_paper_engine(
                     trail_active = False
             cursor += 1
 
-        # 3. Intrabar protective check & causal end-of-minute ATR points trailing update
+        # 3. Intrabar protective check & causal end-of-minute mid-step + ATR points trailing update
         if side != 0:
             adverse = (l if side == 1 else h) - side * HALF_SPREAD_CENTS
             favorable = (h if side == 1 else l) - side * HALF_SPREAD_CENTS
             worst = side * (adverse - entry)
             best = side * (favorable - entry)
             if worst <= stop_profit:
-                _close_trade(i, entry + side * stop_profit, 4 if stop_profit == -sl0 else 7)
+                r_code = 4 if stop_profit == -sl0 else (7 if trail_active else 9)
+                _close_trade(i, entry + side * stop_profit, r_code)
             else:
                 if best > mfe:
                     mfe = best
+                if mid_act_c > 0 and mfe >= mid_act_c and mid_lock_c > stop_profit:
+                    stop_profit = mid_lock_c
                 if mfe >= act_c:
                     trail_active = True
                 if trail_active:
@@ -882,12 +896,18 @@ def _build_condition_checks(
         'bias': 'NEUTRAL',
         'detail': f'当前 5mATR = {atr5:.2f} 点 → 下笔初始止损 = {sl_pts:.2f} 点（限 6.00 ~ 18.00 点）',
     })
+    mid_act_pts = spec.get('mid_act_c', 0) / 100.0
+    mid_lock_pts = spec.get('mid_lock_c', 0) / 100.0
+    mid_desc = (
+        f'先于满 {mid_act_pts:g} 点{"锁 +" + f"{mid_lock_pts:g}" + " 点保本" if mid_lock_pts > 0 else "缩损至 " + f"{mid_lock_pts:g}" + " 点"}；'
+        if mid_act_pts > 0 else ''
+    )
     checks.append({
-        'name': f'ATR 动态点数回撤止盈 ({tr_tf_s})',
+        'name': f'中段台阶 + ATR 动态点数回撤止盈 ({tr_tf_s})',
         'category': '止盈',
         'passed': True,
         'bias': 'NEUTRAL',
-        'detail': f'最高浮盈满 {act_pts:g} 点后启动追踪，当前 {spec["trail_atr_mult"]:g}×{tr_tf_s} 回撤距离 = {tr_pts:.2f} 点（15mATR={atr15:.2f} 点，不封顶）',
+        'detail': f'{mid_desc}满 {act_pts:g} 点后启动追踪，当前 {spec["trail_atr_mult"]:g}×{tr_tf_s} 回撤距离 = {tr_pts:.2f} 点（15mATR={atr15:.2f} 点，不封顶）',
     })
 
     exs = spec['exit_seconds']
