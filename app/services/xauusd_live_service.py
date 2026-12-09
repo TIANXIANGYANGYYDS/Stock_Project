@@ -1,8 +1,9 @@
 """Read-only live XAUUSD multi-timeframe signal & paper-execution service.
 
-Reads live 1m candles from the local xauusd MongoDB (read-only) merged with the
-frozen local historical tail for full Q-Trend(200) / MACD / 4H / Daily warmup.
-Zero MongoDB writes. Results are cached per latest 1m candle timestamp.
+- Completed bars only for causal Q-Trend / MACD / ATR / Regime calculation (zero intrabar repaint).
+- Appends real-time forming candle (aggregated from latest 1m bars) to 5m/15m/30m/1h/4h chart data so the rightmost bar moves live with current price.
+- Fixed calendar-anchored paper windows (e.g. 2026-12-01 live start, 2026-11-01, 2026-07-01) so account PnL never drifts intrabar when flat.
+- Supports focus_ts windowing so clicking any historical trade locates its exact candles even on 1m timeframe.
 """
 from __future__ import annotations
 
@@ -10,7 +11,6 @@ import logging
 import math
 import threading
 import time
-from collections import defaultdict
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -31,13 +31,19 @@ PERIODS = (60, 300, 900, 1800, 3600, 14400)
 TF_MAP = {'1m': 60, '5m': 300, '15m': 900, '30m': 1800, '1h': 3600, '4h': 14400}
 TF_LABELS = {60: '1m', 300: '5m', 900: '15m', 1800: '30m', 3600: '1h', 14400: '4h'}
 
-HALF_SPREAD_CENTS = 25  # 0.50 USD/oz total spread (Bid = Mid - 0.25, Ask = Mid + 0.25)
+PERIOD_PRESETS: dict[str, dict[str, Any]] = {
+    'dec_live': {'label': '12月实盘 (12.01起)', 'anchor_utc2': (2026, 12, 1)},
+    'nov_valid': {'label': '11月验证至今 (11.01起)', 'anchor_utc2': (2026, 11, 1)},
+    'oct_oos': {'label': '10月样本外至今 (10.01起)', 'anchor_utc2': (2026, 10, 1)},
+    'h2_2026': {'label': '下半年全段 (07.01起)', 'anchor_utc2': (2026, 7, 1)},
+}
+
+HALF_SPREAD_CENTS = 25  # 0.50 USD/oz total spread
 INITIAL_BALANCE_CENTS = 100000  # $1,000.00
 
 HISTORY_TAPE_PATH = Path('/home/txy/Documents/Codex/2026-12-03/stock-xauusd/work/xau-long-study/tape-1m-202506-20261208.npz')
 READER_ENV_PATH = Path.home() / '.config/xauusd/reader.env'
 
-# Built-in strategy definitions verified in 18-month bull+bear + Nov valid + Dec live study
 STRATEGY_META: dict[str, dict[str, Any]] = {
     'H_BI_OPT': {
         'id': 'H_BI_OPT',
@@ -58,17 +64,17 @@ STRATEGY_META: dict[str, dict[str, Any]] = {
             'eq25': {'net_pnl': 2451.22, 'max_dd_pct': 18.23, 'sharpe': 2.36, 'sortino': 5.01, 'win_rate': 49.78, 'avg_hold_min': 138.8, 'win_months': '14/19'},
         },
         'spec': {
-            'mode': 0,  # BI
+            'mode': 0,
             'q_seconds': (60, 300, 900, 14400),
             'macd_seconds': 14400,
             'exit_seconds': 3600,
             'regime': 'MOM240',
-            'chop_mode': 5,     # M5 ATR in [2, 10]
+            'chop_mode': 5,
             'htf_mode': 0,
             'session_mode': 0,
-            'guard_mode': 5,    # cooldown 30m + daily 3-loss breaker
-            'time_stop_mode': 2,  # >=120m & MFE<4 & underwater
-            'exit_cfg': (0, 2.5, 1500, 0, 0.0, 0, 3, 1000, 2.0, 0),  # E11
+            'guard_mode': 5,
+            'time_stop_mode': 2,
+            'exit_cfg': (0, 2.5, 1500, 0, 0.0, 0, 3, 1000, 2.0, 0),
         },
     },
     'B_BI_OPT': {
@@ -89,17 +95,17 @@ STRATEGY_META: dict[str, dict[str, Any]] = {
             'eq25': {'net_pnl': 1234.51, 'max_dd_pct': 14.71, 'sharpe': 1.83, 'sortino': 4.20, 'win_rate': 44.80, 'avg_hold_min': 143.0, 'win_months': '10/19'},
         },
         'spec': {
-            'mode': 0,  # BI
+            'mode': 0,
             'q_seconds': (300, 14400),
             'macd_seconds': 14400,
             'exit_seconds': 900,
             'regime': 'MAD',
             'chop_mode': 5,
-            'htf_mode': 1,      # Q30 aligned
+            'htf_mode': 1,
             'session_mode': 0,
-            'guard_mode': 3,    # daily 2-loss breaker
+            'guard_mode': 3,
             'time_stop_mode': 0,
-            'exit_cfg': (0, 2.5, 1500, 0, 0.0, 0, 2, 1500, 25.0, 2500),  # E01
+            'exit_cfg': (0, 2.5, 1500, 0, 0.0, 0, 2, 1500, 25.0, 2500),
         },
     },
     'A_S_OPT': {
@@ -120,17 +126,17 @@ STRATEGY_META: dict[str, dict[str, Any]] = {
             'eq25': {'net_pnl': 1640.75, 'max_dd_pct': 34.29, 'sharpe': 1.64, 'sortino': 5.08, 'win_rate': 46.92, 'avg_hold_min': 88.6, 'win_months': '10/19'},
         },
         'spec': {
-            'mode': -1,  # S
+            'mode': -1,
             'q_seconds': (60, 300, 900),
             'macd_seconds': 60,
             'exit_seconds': 1800,
             'regime': 'NONE',
-            'chop_mode': 3,     # M15 ER >= 0.25
-            'htf_mode': 2,      # Q60 aligned
-            'session_mode': 2,  # 06-21 UTC+2
-            'guard_mode': 3,    # daily 2-loss breaker
+            'chop_mode': 3,
+            'htf_mode': 2,
+            'session_mode': 2,
+            'guard_mode': 3,
             'time_stop_mode': 0,
-            'exit_cfg': (0, 2.5, 1500, 0, 0.0, 0, 3, 1000, 2.0, 0),  # E11
+            'exit_cfg': (0, 2.5, 1500, 0, 0.0, 0, 3, 1000, 2.0, 0),
         },
     },
     'PORT_ALL_4WAY': {
@@ -161,7 +167,6 @@ STRATEGY_META: dict[str, dict[str, Any]] = {
     },
 }
 
-# Internal helper sub-strategies used inside PORT_ALL_4WAY
 INTERNAL_SUB_SPECS: dict[str, dict[str, Any]] = {
     'H_L_OPT': {
         'name': 'H_L 只做多(4H动量)',
@@ -174,9 +179,9 @@ INTERNAL_SUB_SPECS: dict[str, dict[str, Any]] = {
         'chop_mode': 5,
         'htf_mode': 0,
         'session_mode': 0,
-        'guard_mode': 1,      # cooldown 30m
+        'guard_mode': 1,
         'time_stop_mode': 2,
-        'exit_cfg': (0, 2.5, 1500, 1200, 0.5, 100, 2, 1500, 40.0, 0),  # E08
+        'exit_cfg': (0, 2.5, 1500, 1200, 0.5, 100, 2, 1500, 40.0, 0),
     },
     'A_BI_OPT': {
         'name': 'A_BI 双向短线',
@@ -191,7 +196,7 @@ INTERNAL_SUB_SPECS: dict[str, dict[str, Any]] = {
         'session_mode': 0,
         'guard_mode': 5,
         'time_stop_mode': 0,
-        'exit_cfg': (0, 2.5, 1500, 0, 0.0, 0, 3, 1000, 2.0, 0),  # E11
+        'exit_cfg': (0, 2.5, 1500, 0, 0.0, 0, 3, 1000, 2.0, 0),
     },
 }
 
@@ -212,6 +217,7 @@ def _fmt_ts(ts: int, tz: timezone) -> str:
 
 
 def _aggregate_bars(times: np.ndarray, ohlc: np.ndarray, seconds: int, offset_seconds: int = 0) -> dict[str, np.ndarray]:
+    """Completed bars ONLY (en <= max_end) for strictly causal indicator computation."""
     if seconds == 60 and offset_seconds % 60 == 0:
         return {
             'start': times.copy(),
@@ -259,10 +265,34 @@ def _aggregate_bars(times: np.ndarray, ohlc: np.ndarray, seconds: int, offset_se
     }
 
 
+def _build_forming_bar(times: np.ndarray, ohlc: np.ndarray, seconds: int, last_completed_end: int, last_q_state: str) -> dict[str, Any] | None:
+    """Aggregate any 1m bars in the currently in-progress bucket (>= last_completed_end) for live chart display."""
+    if seconds <= 60 or len(times) == 0:
+        return None
+    offset = 7200 if seconds == 14400 else 0
+    latest_ts = int(times[-1])
+    cur_bucket_start = ((latest_ts + offset) // seconds) * seconds - offset
+    if cur_bucket_start < last_completed_end:
+        return None
+    idx = np.searchsorted(times, cur_bucket_start, side='left')
+    if idx >= len(times):
+        return None
+    seg = ohlc[idx:]
+    return {
+        'time': int(cur_bucket_start),
+        'open': round(float(seg[0, 0]), 2),
+        'high': round(float(seg[:, 1].max()), 2),
+        'low': round(float(seg[:, 2].min()), 2),
+        'close': round(float(seg[-1, 3]), 2),
+        'q_state': last_q_state,
+        'is_forming': True,
+        'minute_count': int(len(seg)),
+    }
+
+
 def _calc_qtrend_and_macd(bars: dict[str, np.ndarray], period: int = 200, atr_period: int = 14, mult: float = 0.8) -> dict[str, np.ndarray]:
     o, h, l, c = bars['open'], bars['high'], bars['low'], bars['close']
     n = len(c)
-    # True range & Wilder RMA ATR(14) matching Pine v5 exactly
     prev_c = np.r_[c[0], c[:-1]]
     tr = np.maximum(h - l, np.maximum(np.abs(h - prev_c), np.abs(l - prev_c)))
     tr[0] = h[0] - l[0]
@@ -304,7 +334,6 @@ def _calc_qtrend_and_macd(bars: dict[str, np.ndarray], period: int = 200, atr_pe
         last_m = m
         last_state = cur_state
 
-    # MACD (12, 26, 9) matching Decimal EMA12 - EMA26
     fast = np.empty(n, dtype=np.float64)
     slow = np.empty(n, dtype=np.float64)
     dif = np.empty(n, dtype=np.float64)
@@ -365,13 +394,11 @@ def _build_strategy_events(
     w_start: int,
     w_end: int,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Return (events[M, 4], gate[M]) with strictly causal completed-bar signal alignment."""
     q_secs = spec['q_seconds']
     macd_sec = spec['macd_seconds']
     exit_sec = spec['exit_seconds']
     mode = spec['mode']
 
-    # Union of all completed bar end timestamps within [w_start, w_end)
     parts = [np.array([w_start], dtype=np.int64)]
     for s in PERIODS:
         ends = indicators[s]['end']
@@ -379,7 +406,6 @@ def _build_strategy_events(
     timeline = np.unique(np.concatenate(parts))
     idx_map = {s: np.maximum(0, np.searchsorted(indicators[s]['end'], timeline, side='right') - 1) for s in PERIODS}
 
-    # Entry episodes (False -> True transition) for Long (+1) and Short (-1)
     l_cond = np.ones(len(timeline), dtype=np.bool_)
     s_cond = np.ones(len(timeline), dtype=np.bool_)
     for s in q_secs:
@@ -390,14 +416,12 @@ def _build_strategy_events(
     l_cond &= (dif > 0)
     s_cond &= (dif < 0)
 
-    # First index is baseline state before window; episode opens on False -> True
     l_ep = np.zeros(len(timeline), dtype=np.bool_)
     s_ep = np.zeros(len(timeline), dtype=np.bool_)
     if len(timeline) > 1:
         l_ep[1:] = l_cond[1:] & (~l_cond[:-1])
         s_ep[1:] = s_cond[1:] & (~s_cond[:-1])
 
-    # Exit signal on exact bar completion of exit_sec
     ex_ind = indicators[exit_sec]
     ex_idx = idx_map[exit_sec]
     ex_fresh = ex_ind['end'][ex_idx] == timeline
@@ -459,9 +483,9 @@ def _run_paper_engine(
     gate: np.ndarray,
     spec: dict[str, Any],
     risk_sizing: bool,
+    sub_code: str = '',
     sub_name: str = '',
 ) -> dict[str, Any]:
-    """Exact strictly-causal paper-trading engine returning live position, curve, trades & metrics."""
     n = len(times)
     curve = np.empty(n, dtype=np.int64)
     balance_curve = np.empty(n, dtype=np.int64)
@@ -504,8 +528,10 @@ def _run_paper_engine(
         exit_ts = int(times[exit_idx])
         entry_ts = int(times[entry_i])
         hold_min = round((exit_ts - entry_ts) / 60.0, 1)
+        tid = len(trades) + 1
         trades.append({
-            'id': len(trades) + 1,
+            'id': tid,
+            'trade_uid': f'{sub_code}-{entry_ts}-{tid}',
             'sub_strategy': sub_name,
             'side': 'LONG' if side == 1 else 'SHORT',
             'lots': round(init_qty / 100.0, 2),
@@ -517,6 +543,7 @@ def _run_paper_engine(
             'exit_time_bj': _fmt_ts(exit_ts, BJ),
             'entry_price': round(entry / 100.0, 2),
             'exit_price': round(fill_price / 100.0, 2),
+            'initial_stop_price': round((entry - side * sl0) / 100.0, 2),
             'pnl_usd': round(total_pnl / 100.0, 2),
             'holding_min': hold_min,
             'reason': REASON_LABELS.get(reason_code, '平仓'),
@@ -650,10 +677,9 @@ def _run_paper_engine(
         curve[i] = eq
         balance_curve[i] = balance
 
-    # Current live position & risk state at latest minute
     last_t = int(times[-1])
     last_c = int(ohlc_cents[-1, 3])
-    last_atr5 = float(features[-1, 6])  # completed M5 ATR at latest bar close
+    last_atr5 = float(features[-1, 6])
     planned_sl = int(stop_cents_cfg) if stop_cents_cfg > 0 else min(int(stop_atr_max), max(500, int(math.ceil(stop_atr_mult * last_atr5))))
     planned_qty = min(5, max(1, 2500 // planned_sl)) if risk_sizing else 5
 
@@ -755,6 +781,7 @@ def _compute_metrics(times: np.ndarray, curve: np.ndarray, end_balance_cents: in
         'ret_pct': ret_pct,
         'max_dd_pct': round(dd_pct, 2),
         'sharpe': round(sharpe, 2),
+        'sharpe_reliable': bool(n_days >= 20),
         'sortino': round(sortino, 2),
         'calmar': round(calmar, 2),
         'trades': nt,
@@ -778,34 +805,25 @@ def _build_condition_checks(
     checks: list[dict[str, Any]] = []
     mode = spec['mode']
 
-    # 1. Q-Trend multi-timeframe entry states
-    q_states = {}
-    for s in spec['q_seconds']:
-        st = int(indicators[s]['state'][-1])
-        q_states[s] = st
+    q_states = {s: int(indicators[s]['state'][-1]) for s in spec['q_seconds']}
     all_long = all(v == 1 for v in q_states.values())
     all_short = all(v == -1 for v in q_states.values())
     q_desc = ' / '.join(f"Q{s//60}={'BUY' if v==1 else ('SELL' if v==-1 else '无')}" for s, v in q_states.items())
     if mode == -1:
-        q_pass = all_short
-        q_bias = 'SHORT' if all_short else 'NEUTRAL'
+        q_pass, q_bias = all_short, ('SHORT' if all_short else 'NEUTRAL')
     elif mode == 1:
-        q_pass = all_long
-        q_bias = 'LONG' if all_long else 'NEUTRAL'
+        q_pass, q_bias = all_long, ('LONG' if all_long else 'NEUTRAL')
     else:
         q_pass = all_long or all_short
         q_bias = 'LONG' if all_long else ('SHORT' if all_short else 'NEUTRAL')
     checks.append({'name': '多周期 Q-Trend 共振', 'category': '入场', 'passed': q_pass, 'bias': q_bias, 'detail': q_desc})
 
-    # 2. MACD DIF
     ms = spec['macd_seconds']
     dif = float(indicators[ms]['dif'][-1])
     if mode == -1:
-        m_pass = dif < 0
-        m_bias = 'SHORT' if dif < 0 else 'NEUTRAL'
+        m_pass, m_bias = dif < 0, ('SHORT' if dif < 0 else 'NEUTRAL')
     elif mode == 1:
-        m_pass = dif > 0
-        m_bias = 'LONG' if dif > 0 else 'NEUTRAL'
+        m_pass, m_bias = dif > 0, ('LONG' if dif > 0 else 'NEUTRAL')
     else:
         m_pass = (dif > 0 and q_bias == 'LONG') or (dif < 0 and q_bias == 'SHORT') or (q_bias == 'NEUTRAL' and dif != 0)
         m_bias = 'LONG' if dif > 0 else ('SHORT' if dif < 0 else 'NEUTRAL')
@@ -817,7 +835,6 @@ def _build_condition_checks(
         'detail': f'当前 DIF = {dif:+.3f}（{"多头区" if dif > 0 else "空头区"}）',
     })
 
-    # 3. Broad regime filter
     reg = spec['regime']
     if reg == 'MOM240':
         rv = int(native[14400]['MOM'][-1])
@@ -832,7 +849,6 @@ def _build_condition_checks(
         checks.append({'name': '日线均线趋势门控', 'category': '过滤', 'passed': rp, 'bias': rb,
                        'detail': f'日线 SMA5/SMA20：{"多头排列" if rv == 1 else ("空头排列" if rv == -1 else "交叉震荡")}'})
 
-    # 4. HTF Q alignment
     htf_mode = spec['htf_mode']
     if htf_mode in (1, 2):
         hs = 1800 if htf_mode == 1 else 3600
@@ -842,7 +858,6 @@ def _build_condition_checks(
         checks.append({'name': f'Q{hs//60} 大周期共振', 'category': '过滤', 'passed': hp, 'bias': hb,
                        'detail': f'Q{hs//60} 当前状态：{"BUY" if hv == 1 else ("SELL" if hv == -1 else "无")}'})
 
-    # 5. Chop / volatility gate
     cm = spec['chop_mode']
     if cm == 5:
         atr5 = float(native[300]['atr'][-1])
@@ -855,14 +870,12 @@ def _build_condition_checks(
         checks.append({'name': '15m 效率比(ER)震荡过滤', 'category': '过滤', 'passed': ok_er, 'bias': 'NEUTRAL',
                        'detail': f'当前 M15 ER = {er15:.3f}（要求 ≥ 0.250）'})
 
-    # 6. Session gate
     if spec['session_mode'] == 2:
         h_utc2 = ((latest_ts + 7200) // 3600) % 24
         ok_s = 6 <= h_utc2 < 21
         checks.append({'name': '活跃时段过滤 (06-21 UTC+2)', 'category': '过滤', 'passed': ok_s, 'bias': 'NEUTRAL',
                        'detail': f'当前 UTC+2 小时 = {h_utc2:02d}:00（{"允许交易" if ok_s else "休眠时段"}）'})
 
-    # 7. Risk guard (cooldown & daily breaker)
     cd = risk_state['cooldown_remaining_min']
     br = risk_state['daily_breaker_active']
     cl = risk_state['day_consec_losses']
@@ -875,7 +888,6 @@ def _build_condition_checks(
         'detail': f'今日连亏 {cl}/{bl if bl else "∞"} 笔；冷却剩余 {cd:.0f} 分钟（{"正常放行" if (not br and cd <= 0) else "暂停开仓"}）',
     })
 
-    # 8. Exit signal monitor
     exs = spec['exit_seconds']
     ex_st = int(indicators[exs]['state'][-1])
     checks.append({
@@ -888,6 +900,19 @@ def _build_condition_checks(
     return checks
 
 
+def _resolve_window_start(period: str, window_days: int | None, min_ts: int, max_end: int) -> tuple[int, str, str]:
+    if period in PERIOD_PRESETS:
+        p = PERIOD_PRESETS[period]
+        y, m, d = p['anchor_utc2']
+        anchor = int(datetime(y, m, d, tzinfo=TZ2).timestamp())
+        return max(min_ts + 300, anchor), period, p['label']
+    days = window_days or 14
+    # Align to UTC+2 00:00 midnight so start boundary does not drift every minute
+    cur_day_start = ((max_end + 7200) // 86400) * 86400 - 7200
+    anchor = cur_day_start - days * 86400
+    return max(min_ts + 300, anchor), f'd{days}', f'近 {days} 天'
+
+
 class XauusdLiveService:
     """Thread-safe, read-only live XAUUSD strategy & paper execution service."""
 
@@ -896,8 +921,9 @@ class XauusdLiveService:
         self._base_times: np.ndarray | None = None
         self._base_ohlc: np.ndarray | None = None
         self._mongo_uri: str | None = None
-        self._cache_key: tuple[int, int] | None = None
-        self._cached_bundle: dict[str, Any] | None = None
+        self._tape_cache_ts: int = 0
+        self._tape_cache_ind: tuple[np.ndarray, np.ndarray, str, dict[int, dict[str, np.ndarray]], dict[int, dict[str, np.ndarray]]] | None = None
+        self._bundle_cache: dict[tuple[int, str], dict[str, Any]] = {}
 
     def _ensure_base_history(self) -> tuple[np.ndarray, np.ndarray]:
         if self._base_times is not None and self._base_ohlc is not None:
@@ -906,8 +932,8 @@ class XauusdLiveService:
             with np.load(HISTORY_TAPE_PATH) as z:
                 times = z['times']
                 ohlc = z['ohlc']
-            # Keep last 95 calendar days (~90k 1m bars) for fast, complete 4H/Daily warmup
-            cutoff = int(times[-1]) - 95 * 86400
+            # Keep from 2026-05-01 (~220 days) so H2 2026 (07-01) has full 60-day warmup!
+            cutoff = int(datetime(2026, 5, 1, tzinfo=TZ2).timestamp())
             mask = times >= cutoff
             self._base_times = times[mask].astype(np.int64)
             self._base_ohlc = ohlc[mask].astype(np.float64)
@@ -926,7 +952,6 @@ class XauusdLiveService:
         return self._mongo_uri
 
     def _fetch_live_1m_tail(self, since_epoch: int) -> tuple[dict[int, tuple[float, float, float, float]], str]:
-        """Read latest 1m candles from local xauusd MongoDB (read-only, bounded)."""
         client = MongoClient(
             self._get_mongo_uri(),
             tz_aware=True,
@@ -943,13 +968,12 @@ class XauusdLiveService:
             docs = list(
                 client.xauusd.candles.find(
                     q, {'_id': 0, 'time': 1, 'open': 1, 'high': 1, 'low': 1, 'close': 1}
-                ).sort('time', 1).limit(30000).max_time_ms(5000)
+                ).sort('time', 1).limit(40000).max_time_ms(5000)
             )
         finally:
             client.close()
         out: dict[int, tuple[float, float, float, float]] = {}
         for d in docs:
-            # Sina 1m candles use bar-end timestamps -> subtract 60s to match start_epoch convention
             ts = int(d['time'].timestamp()) - 60
             o, h, l, c = float(d['open']), float(d['high']), float(d['low']), float(d['close'])
             h = max(h, o, c)
@@ -958,53 +982,64 @@ class XauusdLiveService:
                 out[ts] = (o, h, l, c)
         return out, 'MongoDB 实时 1m + 本地历史预热'
 
-    def _load_merged_tape(self) -> tuple[np.ndarray, np.ndarray, str]:
+    def _get_indicators(self) -> tuple[np.ndarray, np.ndarray, str, dict[int, dict[str, np.ndarray]], dict[int, dict[str, np.ndarray]]]:
         base_t, base_o = self._ensure_base_history()
-        # Fetch from 7 days before end of base tape (or all if no base)
         since = (int(base_t[-1]) - 7 * 86400) if len(base_t) else 0
         live_map, src_label = self._fetch_live_1m_tail(since)
-
         if not len(base_t) and not live_map:
             raise LookupError('MongoDB 中暂无 XAUUSD 1m 行情数据')
+
+        latest_live = max(live_map.keys()) if live_map else int(base_t[-1])
+        latest_ts = max(latest_live, int(base_t[-1]) if len(base_t) else 0)
+
+        with self._lock:
+            if self._tape_cache_ts == latest_ts and self._tape_cache_ind is not None:
+                return self._tape_cache_ind
 
         merged: dict[int, tuple[float, float, float, float]] = {}
         for t, row in zip(base_t.tolist(), base_o.tolist()):
             merged[int(t)] = (float(row[0]), float(row[1]), float(row[2]), float(row[3]))
         for t, row in live_map.items():
-            merged[t] = row  # live MongoDB Sina primary takes priority on overlap
+            merged[t] = row
 
         sorted_ts = sorted(merged.keys())
         times = np.array(sorted_ts, dtype=np.int64)
         ohlc = np.array([merged[t] for t in sorted_ts], dtype=np.float64)
-        return times, ohlc, src_label
 
-    def _compute_bundle(self, window_days: int) -> dict[str, Any]:
-        times, ohlc, src_label = self._load_merged_tape()
-        latest_ts = int(times[-1])
-
-        with self._lock:
-            if self._cache_key == (latest_ts, window_days) and self._cached_bundle is not None:
-                return self._cached_bundle
-
-        t0 = time.perf_counter()
         indicators: dict[int, dict[str, np.ndarray]] = {}
         for s in PERIODS:
             raw = _aggregate_bars(times, ohlc, s, offset_seconds=7200 if s == 14400 else 0)
             indicators[s] = _calc_qtrend_and_macd(raw)
-
         native: dict[int, dict[str, np.ndarray]] = {
             s: _calc_regime_cols(indicators[s], s) for s in (300, 900, 3600, 14400)
         }
         daily_raw = _aggregate_bars(times, ohlc, 86400, offset_seconds=7200)
         native[86400] = _calc_regime_cols(daily_raw, 86400)
 
+        res = (times, ohlc, src_label, indicators, native)
+        with self._lock:
+            self._tape_cache_ts = int(times[-1])
+            self._tape_cache_ind = res
+            # Prune old bundle caches when a new minute arrives
+            self._bundle_cache = {k: v for k, v in self._bundle_cache.items() if k[0] == int(times[-1])}
+        return res
+
+    def _compute_bundle(self, period: str = 'dec_live', window_days: int | None = None) -> dict[str, Any]:
+        t0 = time.perf_counter()
+        times, ohlc, src_label, indicators, native = self._get_indicators()
+        latest_ts = int(times[-1])
         w_end = latest_ts + 60
-        w_start = max(int(times[0]) + 300, w_end - window_days * 86400)
+        w_start, p_key, p_label = _resolve_window_start(period, window_days, int(times[0]), w_end)
+
+        with self._lock:
+            cached = self._bundle_cache.get((latest_ts, p_key))
+            if cached is not None:
+                return cached
+
         mask = (times >= w_start) & (times < w_end)
         w_times = times[mask]
         w_ohlc_c = np.rint(ohlc[mask] * 100).astype(np.int64)
 
-        # Strictly causal minute features (ATR/ADX/ER at bar open & bar close)
         w_feats = np.zeros((len(w_times), 12), dtype=np.float64)
         for closing, ev_t in enumerate((w_times, w_times + 60)):
             for col, s in enumerate((300, 900)):
@@ -1014,14 +1049,12 @@ class XauusdLiveService:
                 w_feats[:, closing * 6 + 2 + col] = np.nan_to_num(v['adx'][ix], nan=20.0)
                 w_feats[:, closing * 6 + 4 + col] = np.nan_to_num(v['efficiency'][ix], nan=0.25)
 
-        # Strictly causal HTF Q-Trend states (Q30, Q60, Q240)
         w_htf = np.zeros((len(w_times), 3), dtype=np.int8)
         for col, s in enumerate((1800, 3600, 14400)):
             v = indicators[s]
             ix = np.maximum(0, np.searchsorted(v['end'], w_times, side='right') - 1)
             w_htf[:, col] = v['state'][ix]
 
-        # Run all base single strategies for both eq25 and fixed05
         all_specs: dict[str, tuple[str, dict[str, Any]]] = {
             'H_BI_OPT': ('H_BI 双向4H动量', STRATEGY_META['H_BI_OPT']['spec']),
             'B_BI_OPT': ('B_BI 双向日均线', STRATEGY_META['B_BI_OPT']['spec']),
@@ -1036,10 +1069,9 @@ class XauusdLiveService:
             exec_idx = np.searchsorted(w_times, events[:, 0]) if len(events) else np.zeros(0, dtype=np.int64)
             for sz_key, rs in (('eq25', True), ('fixed05', False)):
                 runs[(sid, sz_key)] = _run_paper_engine(
-                    w_times, w_ohlc_c, w_feats, w_htf, events, exec_idx, gate, spec, rs, sub_name=sname
+                    w_times, w_ohlc_c, w_feats, w_htf, events, exec_idx, gate, spec, rs, sub_code=sid, sub_name=sname
                 )
 
-        # Build PORT_ALL_4WAY composite for both sizings
         for sz_key in ('eq25', 'fixed05'):
             members = STRATEGY_META['PORT_ALL_4WAY']['members']
             comb_eq = np.zeros(len(w_times), dtype=np.float64)
@@ -1085,7 +1117,6 @@ class XauusdLiveService:
                 },
             }
 
-        # 24h quote summary
         q24_mask = times >= (latest_ts - 86400)
         q24_ohlc = ohlc[q24_mask]
         mid = float(ohlc[-1, 3])
@@ -1142,6 +1173,10 @@ class XauusdLiveService:
 
         bundle = {
             'latest_ts': latest_ts,
+            'times': times,
+            'ohlc': ohlc,
+            'period_key': p_key,
+            'period_label': p_label,
             'w_start': w_start,
             'w_end': w_end,
             'w_times': w_times,
@@ -1155,14 +1190,11 @@ class XauusdLiveService:
             'regime_states': regime_states,
         }
         with self._lock:
-            self._cache_key = (latest_ts, window_days)
-            self._cached_bundle = bundle
-        logger.info('Computed live XAUUSD bundle latest=%s window_days=%d in %.1fms',
-                    _fmt_ts(latest_ts + 60, BJ), window_days, bundle['compute_ms'])
+            self._bundle_cache[(latest_ts, p_key)] = bundle
         return bundle
 
-    def list_strategies(self, sizing: str = 'eq25', window_days: int = 14) -> dict[str, Any]:
-        bundle = self._compute_bundle(window_days)
+    def list_strategies(self, sizing: str = 'eq25', period: str = 'dec_live', window_days: int | None = None) -> dict[str, Any]:
+        bundle = self._compute_bundle(period, window_days)
         items = []
         for sid, meta in STRATEGY_META.items():
             run = bundle['runs'][(sid, sizing)]
@@ -1182,7 +1214,7 @@ class XauusdLiveService:
                 'benchmark_18m': meta['benchmark_18m'][sizing],
             })
         return {
-            'meta': self._build_meta(bundle, window_days),
+            'meta': self._build_meta(bundle),
             'quote': bundle['quote'],
             'strategies': items,
         }
@@ -1192,8 +1224,10 @@ class XauusdLiveService:
         strategy_id: str = 'H_BI_OPT',
         sizing: str = 'eq25',
         timeframe: str = '15m',
-        bars: int = 240,
-        window_days: int = 14,
+        bars: int = 1200,
+        period: str = 'dec_live',
+        window_days: int | None = None,
+        focus_ts: int | None = None,
     ) -> dict[str, Any]:
         if strategy_id not in STRATEGY_META:
             raise KeyError(f'未知策略: {strategy_id}')
@@ -1202,17 +1236,23 @@ class XauusdLiveService:
         if timeframe not in TF_MAP:
             raise ValueError(f'timeframe 仅支持 {", ".join(TF_MAP.keys())}')
 
-        bundle = self._compute_bundle(window_days)
+        bundle = self._compute_bundle(period, window_days)
         meta_cfg = STRATEGY_META[strategy_id]
         run = bundle['runs'][(strategy_id, sizing)]
         tf_sec = TF_MAP[timeframe]
 
-        # Slice latest K-line bars for chart
         ind = bundle['indicators'][tf_sec]
         n_ind = len(ind['start'])
-        start_idx = max(0, n_ind - bars)
+        if focus_ts is not None and n_ind > bars:
+            center_idx = int(np.searchsorted(ind['start'], focus_ts, side='right') - 1)
+            start_idx = max(0, min(n_ind - bars, center_idx - bars // 3))
+            end_idx = min(n_ind, start_idx + bars)
+        else:
+            start_idx = max(0, n_ind - bars)
+            end_idx = n_ind
+
         candles = []
-        for j in range(start_idx, n_ind):
+        for j in range(start_idx, end_idx):
             st = int(ind['state'][j])
             candles.append({
                 'time': int(ind['start'][j]),
@@ -1221,32 +1261,46 @@ class XauusdLiveService:
                 'low': round(float(ind['low'][j]), 2),
                 'close': round(float(ind['close'][j]), 2),
                 'q_state': 'BUY' if st == 1 else ('SELL' if st == -1 else 'NONE'),
+                'is_forming': False,
             })
+
+        # Append live forming (in-progress) bar on >=5m charts when viewing the live tail!
+        if end_idx == n_ind and tf_sec > 60 and n_ind > 0:
+            last_end = int(ind['end'][-1])
+            last_q = candles[-1]['q_state'] if candles else 'NONE'
+            forming = _build_forming_bar(bundle['times'], bundle['ohlc'], tf_sec, last_end, last_q)
+            if forming is not None:
+                candles.append(forming)
+
         chart_min_ts = candles[0]['time'] if candles else 0
+        chart_max_ts = candles[-1]['time'] if candles else 0
         offset = 7200 if tf_sec == 14400 else 0
 
         def _align_bar_time(ts: int) -> int:
             return ((ts + offset) // tf_sec) * tf_sec - offset
 
-        # Markers for chart (closed trades + currently open position)
         markers = []
         for tr in run['trades']:
             et = _align_bar_time(tr['entry_ts'])
             xt = _align_bar_time(tr['exit_ts'])
-            if et >= chart_min_ts:
+            if chart_min_ts <= et <= chart_max_ts:
                 markers.append({
                     'time': et,
+                    'trade_uid': tr['trade_uid'],
+                    'trade_id': tr['id'],
                     'side': tr['side'],
                     'kind': 'ENTRY',
                     'price': tr['entry_price'],
-                    'label': f"{'开多' if tr['side']=='LONG' else '开空'} {tr['entry_price']:.2f}",
-                    'pnl_usd': None,
+                    'label': f"{'开多' if tr['side']=='LONG' else '开空'} @{tr['entry_price']:.1f}",
+                    'pnl_usd': tr['pnl_usd'],
                     'reason': '',
                     'sub_strategy': tr['sub_strategy'],
                 })
-            if xt >= chart_min_ts:
+            if chart_min_ts <= xt <= chart_max_ts:
                 markers.append({
                     'time': xt,
+                    'trade_uid': tr['trade_uid'],
+                    'trade_id': tr['id'],
                     'side': tr['side'],
                     'kind': 'EXIT',
                     'price': tr['exit_price'],
@@ -1258,24 +1312,25 @@ class XauusdLiveService:
         pos = run['position']
         if pos is not None:
             et = _align_bar_time(pos['entry_ts'])
-            if et >= chart_min_ts:
+            if chart_min_ts <= et <= chart_max_ts:
                 markers.append({
                     'time': et,
+                    'trade_uid': 'OPEN_POS',
+                    'trade_id': 0,
                     'side': pos['side'],
                     'kind': 'ENTRY',
                     'price': pos['entry_price'],
-                    'label': f"持{'多' if pos['side']=='LONG' else '空'} {pos['entry_price']:.2f}",
+                    'label': f"持{'多' if pos['side']=='LONG' else '空'} @{pos['entry_price']:.1f}",
                     'pnl_usd': pos['floating_pnl_usd'],
                     'reason': '持仓中',
                     'sub_strategy': meta_cfg['short_name'],
                 })
         markers.sort(key=lambda m: (m['time'], 0 if m['kind'] == 'ENTRY' else 1))
 
-        # Downsampled equity curve (max 360 points)
         w_times = bundle['w_times']
         curve = run['curve']
         bal_curve = run['balance_curve']
-        step = max(1, len(w_times) // 360)
+        step = max(1, len(w_times) // 400)
         eq_pts = [
             {'time': int(w_times[i]), 'equity': round(float(curve[i]) / 100.0, 2), 'balance': round(float(bal_curve[i]) / 100.0, 2)}
             for i in range(0, len(w_times), step)
@@ -1287,7 +1342,6 @@ class XauusdLiveService:
                 'balance': round(float(bal_curve[-1]) / 100.0, 2),
             })
 
-        # Condition checks & live status
         if strategy_id == 'PORT_ALL_4WAY':
             cond_checks = []
             for sp in run['sub_positions']:
@@ -1301,7 +1355,7 @@ class XauusdLiveService:
                         f"持{'多' if p_obj['side']=='LONG' else '空'} {p_obj['lots']}手 @ {p_obj['entry_price']:.2f}，"
                         f"动态保护价 {p_obj['current_stop_price']:.2f}，浮盈 {p_obj['floating_pnl_usd']:+.2f}$"
                         if p_obj else
-                        f"空仓监控中（窗口累计 {sp['window_pnl_usd']:+.2f}$ / {sp['window_trades']}笔）"
+                        f"空仓监控中（区间累计 {sp['window_pnl_usd']:+.2f}$ / {sp['window_trades']}笔）"
                     ),
                 })
             active_n = sum(1 for sp in run['sub_positions'] if sp['position'] is not None)
@@ -1325,7 +1379,6 @@ class XauusdLiveService:
                 status = 'FLAT_READY' if all_filters else 'FLAT_FILTERED'
                 status_label = '空仓待机（过滤门控已通过，等待新入场共振）' if all_filters else '空仓观望（当前被震荡/大周期过滤拦截）'
 
-        # Strategy comparison cards (lightweight summary for quick switcher)
         strategy_cards = []
         for sid, m in STRATEGY_META.items():
             sr = bundle['runs'][(sid, sizing)]
@@ -1345,7 +1398,7 @@ class XauusdLiveService:
             })
 
         return {
-            'meta': self._build_meta(bundle, window_days),
+            'meta': self._build_meta(bundle),
             'quote': bundle['quote'],
             'strategy': {
                 'id': strategy_id,
@@ -1376,12 +1429,13 @@ class XauusdLiveService:
             'candles': candles,
             'markers': markers,
             'equity_curve': eq_pts,
-            'trades': list(reversed(run['trades'][-100:])),
+            'trades': list(reversed(run['trades'][-250:])),
         }
 
-    def _build_meta(self, bundle: dict[str, Any], window_days: int) -> dict[str, Any]:
+    def _build_meta(self, bundle: dict[str, Any]) -> dict[str, Any]:
         latest_end = bundle['latest_ts'] + 60
         age_sec = max(0, int(time.time()) - latest_end)
+        window_days = max(1, round((bundle['w_end'] - bundle['w_start']) / 86400))
         return {
             'symbol': 'XAUUSD',
             'updated_at_epoch': latest_end,
@@ -1391,6 +1445,8 @@ class XauusdLiveService:
             'is_live_fresh': age_sec <= 300,
             'data_source': bundle['src_label'],
             'spread_usd': 0.50,
+            'period': bundle['period_key'],
+            'period_label': bundle['period_label'],
             'window_days': window_days,
             'window_start_utc2': _fmt_ts(bundle['w_start'], TZ2),
             'window_start_bj': _fmt_ts(bundle['w_start'], BJ),
