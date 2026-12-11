@@ -39,7 +39,7 @@ async def list_xauusd_strategies(
 
 @router.get('/snapshot')
 async def get_xauusd_snapshot(
-    strategy: str = Query('H_BI_ATR', max_length=32),
+    strategy: str = Query('A_BI_Q60_ATR', max_length=32),
     sizing: SizingParam = Query('lot005'),
     timeframe: Literal['1m', '5m', '15m', '30m', '1h', '4h'] = Query('15m'),
     bars: int = Query(1200, ge=60, le=2500),

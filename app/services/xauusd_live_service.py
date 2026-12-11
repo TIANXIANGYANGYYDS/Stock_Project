@@ -1,12 +1,13 @@
-"""Read-only live XAUUSD multi-timeframe signal & pure-gold-points paper-execution service.
+"""Read-only live XAUUSD single-strategy multi-timeframe signal & pure-gold-points paper service.
 
-- All stop-loss, trailing activation, and dynamic trailing pullback distances are 100% pure XAUUSD
-  price points (1 point = $1.00/oz quote move, e.g. 3500 -> 3495 = 5.00 points), completely
-  independent of account balance or lot size.
-- Opening lot size (0.01 / 0.05 / 0.10 lots = 1 / 5 / 10 oz) solely scales dollar PnL ($1 / $5 / $10 per point).
-- Completed bars only for causal Q-Trend / MACD / ATR / Regime calculation (zero intrabar repaint).
-- Appends real-time forming candle (aggregated from latest 1m bars) to 5m/15m/30m/1h/4h chart data so the rightmost bar moves live with current price.
-- Fixed calendar-anchored paper windows (2026-12-01 live start, 2026-11-01, 2026-10-01, 2026-07-01) and focus_ts windowing for click-to-locate trade spotlight.
+Finalized Single Core Strategy (A_BI_Q60_ATR):
+  - Indicators : Q-Trend (period=200, ATR=14, mult=0.8), 1m MACD (8, 21, 5), Wilder ATR14 (5m & 15m)
+  - Entry (BI) : Q1 + Q5 + Q15 aligned + 1m MACD(8,21,5) DIF aligned + 1H Q-Trend (Q60) aligned (first bar of episode)
+  - Initial SL : 3.0 x 5mATR14 gold points, clamped to [6.00, 22.00] points
+  - Mid-stage  : MFE >= 15.00 points -> raise stop to +3.00 points (lock profit)
+  - Dynamic TP : MFE >= 20.00 points -> trail by 1.5 x 15mATR14 gold points from MFE (uncapped)
+  - Signal Exit: Q30 (30m Q-Trend) fresh opposite signal
+  - Sizing     : Fixed 0.01 / 0.05 (default) / 0.10 lots (purely scales USD PnL; 0% effect on gold points)
 """
 from __future__ import annotations
 
@@ -50,11 +51,16 @@ LEGACY_SIZING_ALIASES: dict[str, str] = {
     'fixed05': 'lot005',
     'eq25': 'lot005',
 }
+
+PRIMARY_STRATEGY_ID = 'A_BI_Q60_ATR'
 LEGACY_STRATEGY_ALIASES: dict[str, str] = {
-    'H_BI_OPT': 'H_BI_ATR',
-    'A_S_OPT': 'A_BI_Q60_ATR',
-    'B_BI_OPT': 'H_BI_UNI',
-    'PORT_ALL_4WAY': 'PORT_HA_DUAL',
+    'H_BI_ATR': PRIMARY_STRATEGY_ID,
+    'H_BI_UNI': PRIMARY_STRATEGY_ID,
+    'PORT_HA_DUAL': PRIMARY_STRATEGY_ID,
+    'H_BI_OPT': PRIMARY_STRATEGY_ID,
+    'A_S_OPT': PRIMARY_STRATEGY_ID,
+    'B_BI_OPT': PRIMARY_STRATEGY_ID,
+    'PORT_ALL_4WAY': PRIMARY_STRATEGY_ID,
 }
 
 HALF_SPREAD_CENTS = 25  # 0.50 gold points total spread (Bid = Mid - 0.25, Ask = Mid + 0.25)
@@ -63,70 +69,32 @@ INITIAL_BALANCE_CENTS = 100000  # $1,000.00
 HISTORY_TAPE_PATH = Path('/home/txy/Documents/Codex/2026-12-03/stock-xauusd/work/xau-long-study/tape-1m-202506-20261208.npz')
 READER_ENV_PATH = Path.home() / '.config/xauusd/reader.env'
 
-# Finalized pure-gold-points strategies empirically selected from 52,910 + 6,565 backtests (zero hidden switches)
+# Finalized single live strategy empirically validated across 52,910 SL/TP + 175 indicator-grid backtests
 STRATEGY_META: dict[str, dict[str, Any]] = {
-    'H_BI_ATR': {
-        'id': 'H_BI_ATR',
-        'name': 'H双向+4H动量 · 纯5mATR动态点数版',
-        'short_name': 'H双向 · 4H动量 (5mATR)',
-        'badge': '稳健低回撤首选',
+    PRIMARY_STRATEGY_ID: {
+        'id': PRIMARY_STRATEGY_ID,
+        'name': 'A双向 · 1H顺势（纯黄金点数动态ATR终极版）',
+        'short_name': 'A双向 · 1H顺势',
+        'badge': '唯一主力定版',
         'mode': 'BI',
         'mode_label': '多空双向',
-        'summary': '504组3×5mATR+ATR回撤参数中98.8%全盈利，叠加“满12点缩损至-5点”中段减损台阶后，18个月净赚 +2,315.6 点，0.05手最大回撤压低至 25.0%，点数夏普 2.93。',
+        'params_tag': 'Q-Trend mult=0.8 · ATR=14 · MACD(8,21,5)',
+        'summary': '175组底层指标与5.29万组纯点数止损止盈双盲选第1名：2025.07–2026.12全周期净赚 +3,463.5 点（0.05手+$17,318），点数夏普 2.95，双倍点差仍赚 +2,478.3 点，零杂项开关。',
         'rules': [
-            '入场信号（零附加杂项开关）：Q1 + Q5 + Q15 + Q240 四周期方向一致，且 4H MACD DIF 同向 + 4H 动量(MOM240)同向',
-            '纯点数动态初始止损：开仓即设 3.0 × 5mATR14 黄金点数，并限制在 [6.00, 18.00] 点区间（与账户资金无关）',
-            '中段减损台阶：持仓最高浮盈达到 12.00 点时，将止损上移缩减至 -5.00 点（砍半初始风险，同时保留波段呼吸空间）',
-            '纯点数动态回撤止盈：最高浮盈达到 18.00 点后激活追踪，从最高浮盈回撤 2.0 × 5mATR14 点数时锁盈平仓（不封顶）；Q60 新反向信号退出',
+            '底层指标参数：Q-Trend(period=200, ATR=14, mult=0.8)；MACD(8, 21, 5)；Wilder ATR14（5m 与 15m 纯黄金点数）',
+            '开仓条件（零冷却/熔断杂项开关）：已收盘 Q1 + Q5 + Q15 三周期同向共振 + 1m MACD(8,21,5) DIF 同向 + 1H Q-Trend(Q60) 同向顺势（首次共振触发）',
+            '初始动态止损：开仓即设 3.0 × 5mATR14 黄金点数，限制在 [6.00, 22.00] 点区间（与账户资金和手数无关）',
+            '中段保本锁盈：持仓最高浮盈达到 15.00 点时，将保护止损抬升至 +3.00 点（防止高浮盈单反手变满额止损）',
+            '动态回撤止盈：最高浮盈达到 20.00 点后激活追踪，从最高浮盈回撤 1.5 × 15mATR14 点数时锁盈平仓（不封顶）；Q30 出现新反向信号时强制平仓',
         ],
         'base_18m': {
-            'net_points': 2315.6,
-            'max_dd_pct_005': 25.0,
-            'sharpe': 2.93,
-            'sortino': 5.68,
-            'win_rate': 42.1,
-            'avg_hold_min': 224.0,
-            'win_months': '15/19',
-        },
-        'spec': {
-            'mode': 0,
-            'q_seconds': (60, 300, 900, 14400),
-            'macd_seconds': 14400,
-            'exit_seconds': 3600,
-            'regime': 'MOM240',
-            # Pure gold-points SL, mid-stage risk-cut step & ATR trailing TP (cents = 0.01 point):
-            'sl_atr_mult': 3.0,
-            'sl_min_c': 600,
-            'sl_max_c': 1800,
-            'mid_act_c': 1200,
-            'mid_lock_c': -500,
-            'act_points_c': 1800,
-            'trail_atr_mult': 2.0,
-            'trail_atr_tf': 0,  # 0 = 5mATR, 1 = 15mATR
-        },
-    },
-    'A_BI_Q60_ATR': {
-        'id': 'A_BI_Q60_ATR',
-        'name': 'A双向+1H顺势 · 15mATR普适点数版',
-        'short_name': 'A双向 · 1H顺势 (高收益)',
-        'badge': '总点数进攻王',
-        'mode': 'BI',
-        'mode_label': '多空双向',
-        'summary': '原Q1+Q5+Q15/M1主线叠加1H_Q顺势、3×5mATR(6~22点)止损与“满15点锁+3点保本”台阶，18个月净赚 +3,389.7 点（0.05手+$16,949），点数夏普 2.83，双倍点差仍赚 +2,316.1 点。',
-        'rules': [
-            '入场信号（零附加杂项开关）：Q1 + Q5 + Q15 三周期方向一致，且 1m MACD DIF 同向 + 1H Q-Trend(Q60) 同向顺势',
-            '纯点数动态初始止损：开仓即设 3.0 × 5mATR14 黄金点数，限制在 [6.00, 22.00] 点区间（高波动抗毛刺，不增回撤）',
-            '中段保本锁盈台阶：持仓最高浮盈达到 15.00 点时，将保护止损抬升至 +3.00 点（防止高浮盈单反手打成满额止损）',
-            '纯点数动态回撤止盈：最高浮盈达到 20.00 点后激活追踪，从最高浮盈回撤 1.5 × 15mATR14 点数时锁盈平仓（不封顶）；Q30 新反向信号退出',
-        ],
-        'base_18m': {
-            'net_points': 3389.7,
-            'max_dd_pct_005': 48.3,
-            'sharpe': 2.83,
-            'sortino': 5.52,
-            'win_rate': 47.6,
-            'avg_hold_min': 207.4,
-            'win_months': '15/19',
+            'net_points': 3463.5,
+            'max_dd_pct_005': 46.3,
+            'sharpe': 2.95,
+            'sortino': 5.75,
+            'win_rate': 47.7,
+            'avg_hold_min': 205.9,
+            'win_months': '14/18',
         },
         'spec': {
             'mode': 0,
@@ -144,82 +112,16 @@ STRATEGY_META: dict[str, dict[str, Any]] = {
             'trail_atr_tf': 1,  # 1 = 15mATR
         },
     },
-    'H_BI_UNI': {
-        'id': 'H_BI_UNI',
-        'name': 'H双向+4H动量 · 15mATR全场普适版',
-        'short_name': 'H双向 · 15mATR普适版',
-        'badge': '零定制普适#1',
-        'mode': 'BI',
-        'mode_label': '多空双向',
-        'summary': '使用跨8套双向策略盲选第一的普适参数（满20点按1.5×15mATR追踪）叠加“满12点缩损至-5点”，18个月净赚 +2,214.0 点，最大回撤降到 30.8%，点数夏普 2.75。',
-        'rules': [
-            '入场信号（零附加杂项开关）：Q1 + Q5 + Q15 + Q240 四周期方向一致，且 4H MACD DIF 同向 + 4H 动量(MOM240)同向',
-            '纯点数动态初始止损：开仓即设 3.0 × 5mATR14 黄金点数，限制在 [6.00, 18.00] 点区间',
-            '中段减损台阶：最高浮盈达到 12.00 点时，将止损缩减至 -5.00 点',
-            '纯点数动态回撤止盈：最高浮盈满 20.00 点后按 1.5 × 15mATR14 点数回撤追踪（不封顶）；Q60 新反向信号退出',
-        ],
-        'base_18m': {
-            'net_points': 2214.0,
-            'max_dd_pct_005': 30.8,
-            'sharpe': 2.75,
-            'sortino': 5.38,
-            'win_rate': 38.1,
-            'avg_hold_min': 260.0,
-            'win_months': '15/19',
-        },
-        'spec': {
-            'mode': 0,
-            'q_seconds': (60, 300, 900, 14400),
-            'macd_seconds': 14400,
-            'exit_seconds': 3600,
-            'regime': 'MOM240',
-            'sl_atr_mult': 3.0,
-            'sl_min_c': 600,
-            'sl_max_c': 1800,
-            'mid_act_c': 1200,
-            'mid_lock_c': -500,
-            'act_points_c': 2000,
-            'trail_atr_mult': 1.5,
-            'trail_atr_tf': 1,  # 1 = 15mATR
-        },
-    },
-    'PORT_HA_DUAL': {
-        'id': 'PORT_HA_DUAL',
-        'name': 'H+A 双主力纯点数等权组合',
-        'short_name': 'H+A 双主力等权组合',
-        'badge': '攻守兼备组合',
-        'mode': 'PORT',
-        'mode_label': '双主力组合',
-        'summary': '50% H双向(满12点缩损-5点+5mATR追踪) + 50% A双向(6~22点止损+满15点锁+3点+15mATR追踪) 独立子仓运行，18个月组合净点数 +2,852.7 点，组合夏普 3.14。',
-        'rules': [
-            '组合架构：2 套跨牛熊抗双倍点差主力策略各占 50% 权重，各自独立按纯黄金点数执行开平仓、中段台阶与 ATR 追踪',
-            '子策略 1 (50%)：H双向 · 4H动量（3.0×5mATR[6~18点] 止损 | 满12点缩损-5点 | 满18点按 2.0×5mATR 点数回撤追踪 + Q60退出）',
-            '子策略 2 (50%)：A双向 · 1H顺势（3.0×5mATR[6~22点] 止损 | 满15点锁+3点保本 | 满20点按 1.5×15mATR 点数回撤追踪 + Q30退出）',
-        ],
-        'base_18m': {
-            'net_points': 2852.7,
-            'max_dd_pct_005': 23.8,
-            'sharpe': 3.14,
-            'sortino': 6.25,
-            'win_rate': 45.9,
-            'avg_hold_min': 210.0,
-            'win_months': '16/19',
-        },
-        'members': [
-            ('H_BI_ATR', 0.50),
-            ('A_BI_Q60_ATR', 0.50),
-        ],
-    },
 }
 
 REASON_LABELS = {
     0: '初始ATR点数止损(跳空首价)',
-    2: '退出周期Q反向信号',
+    2: '退出周期Q30反向信号',
     4: '初始ATR点数止损(触价)',
     6: 'ATR动态点数回撤止盈(首价)',
     7: 'ATR动态点数回撤止盈(触价)',
-    8: '中段减损/保本台阶(首价)',
-    9: '中段减损/保本台阶(触价)',
+    8: '中段保本锁盈+3点(首价)',
+    9: '中段保本锁盈+3点(触价)',
 }
 
 
@@ -239,9 +141,7 @@ def _normalize_strategy(strategy_id: str) -> str:
 
 def _benchmark_for_sizing(base_18m: dict[str, Any], sz_key: str) -> dict[str, Any]:
     usd_per_pt = SIZING_SPECS[sz_key]['usd_per_point']
-    scale = usd_per_pt / 5.0
     net_pts = float(base_18m['net_points'])
-    # Scale drawdown estimate monotonically around 0.05-lot empirical DD
     dd_005 = float(base_18m['max_dd_pct_005'])
     est_dd = round(min(95.0, dd_005 * (0.28 if sz_key == 'lot001' else (1.0 if sz_key == 'lot005' else 1.65))), 1)
     return {
@@ -253,7 +153,6 @@ def _benchmark_for_sizing(base_18m: dict[str, Any], sz_key: str) -> dict[str, An
         'win_rate': float(base_18m['win_rate']),
         'avg_hold_min': float(base_18m['avg_hold_min']),
         'win_months': str(base_18m['win_months']),
-        'scale_factor': scale,
     }
 
 
@@ -335,7 +234,15 @@ def _build_forming_bar(times: np.ndarray, ohlc: np.ndarray, seconds: int, last_c
     }
 
 
-def _calc_qtrend_and_macd(bars: dict[str, np.ndarray], period: int = 200, atr_period: int = 14, mult: float = 0.8) -> dict[str, np.ndarray]:
+def _calc_qtrend_and_macd(
+    bars: dict[str, np.ndarray],
+    period: int = 200,
+    atr_period: int = 14,
+    mult: float = 0.8,
+    macd_fast: int = 8,
+    macd_slow: int = 21,
+    macd_sig: int = 5,
+) -> dict[str, np.ndarray]:
     o, h, l, c = bars['open'], bars['high'], bars['low'], bars['close']
     n = len(c)
     prev_c = np.r_[c[0], c[:-1]]
@@ -383,7 +290,7 @@ def _calc_qtrend_and_macd(bars: dict[str, np.ndarray], period: int = 200, atr_pe
     slow = np.empty(n, dtype=np.float64)
     dif = np.empty(n, dtype=np.float64)
     dea = np.empty(n, dtype=np.float64)
-    af, as_, ad = 2.0 / 13.0, 2.0 / 27.0, 2.0 / 10.0
+    af, as_, ad = 2.0 / (macd_fast + 1.0), 2.0 / (macd_slow + 1.0), 2.0 / (macd_sig + 1.0)
     if n > 0:
         fast[0] = slow[0] = c[0]
         dif[0] = 0.0
@@ -490,18 +397,10 @@ def _build_strategy_events(
     events = np.array(ev_rows, dtype=np.int64)
     regime = spec['regime']
     gate = np.ones(len(events), dtype=np.bool_)
-    if regime != 'NONE':
-        reg_map = {
-            'MOM240': (14400, 'MOM'),
-            'MAD': (86400, 'MA'),
-            'MA60': (3600, 'MA'),
-            'Q60': (3600, 'Q'),
-            'Q240': (14400, 'Q'),
-        }
-        rs, rcol = reg_map[regime]
-        rv = native[rs]
+    if regime == 'Q60':
+        rv = native[3600]
         rix = np.maximum(0, np.searchsorted(rv['end'], events[:, 0], side='right') - 1)
-        gate = (rv[rcol][rix] == events[:, 1])
+        gate = (rv['Q'][rix] == events[:, 1])
     return events, gate
 
 
@@ -517,7 +416,7 @@ def _run_pure_points_paper_engine(
     sub_code: str = '',
     sub_name: str = '',
 ) -> dict[str, Any]:
-    """Strictly causal 1-minute pure-gold-points execution engine (matches run_xau_atr3_f5_study.py 1-to-1)."""
+    """Strictly causal 1-minute pure-gold-points execution engine."""
     n = len(times)
     curve = np.empty(n, dtype=np.int64)
     balance_curve = np.empty(n, dtype=np.int64)
@@ -586,7 +485,6 @@ def _run_pure_points_paper_engine(
             'reason': REASON_LABELS.get(reason_code, '平仓'),
             'initial_stop_points': sl_pts,
             'mfe_points': mfe_pts,
-            # Legacy compatibility fields
             'initial_stop_usd': sl_pts,
             'mfe_usd': mfe_pts,
         })
@@ -631,7 +529,7 @@ def _run_pure_points_paper_engine(
                     trail_active = False
             cursor += 1
 
-        # 3. Intrabar protective check & causal end-of-minute mid-step + ATR points trailing update
+        # 3. Intrabar protective check & causal minute-close protection update
         if side != 0:
             adverse = (l if side == 1 else h) - side * HALF_SPREAD_CENTS
             favorable = (h if side == 1 else l) - side * HALF_SPREAD_CENTS
@@ -652,7 +550,7 @@ def _run_pure_points_paper_engine(
                     if cand > stop_profit:
                         stop_profit = cand
 
-        # 4. Mark-to-market account equity & pure cumulative gold points
+        # 4. Mark-to-market equity & cumulative gold points
         float_pts_c = side * ((c - side * HALF_SPREAD_CENTS) - entry) if side != 0 else 0
         eq = balance + float_pts_c * qty_oz
         if eq > peak_eq:
@@ -707,7 +605,6 @@ def _run_pure_points_paper_engine(
             'trail_active': bool(trail_active),
             'locked_points': lock_pts,
             'act_points': round(act_c / 100.0, 2),
-            # Legacy compatibility
             'mfe_usd': mfe_pts,
             'locked_profit_usd': lock_pts,
         }
@@ -728,8 +625,7 @@ def _run_pure_points_paper_engine(
             'planned_next_lots': round(qty_oz / 100.0, 2),
             'trail_activation_points': act_pts,
             'current_trail_pullback_points': planned_trail_pts,
-            'trail_rule_short': f'满{act_pts:g}点回撤{trail_mult:g}×{trail_tf_lbl}({planned_trail_pts:.2f}点)',
-            # Legacy compatibility
+            'trail_rule_short': f'满15锁+3 · 满{act_pts:g}点回撤{trail_mult:g}×{trail_tf_lbl}({planned_trail_pts:.2f}点)',
             'day_consec_losses': 0,
             'breaker_limit': None,
             'daily_breaker_active': False,
@@ -827,99 +723,67 @@ def _build_condition_checks(
     risk_state: dict[str, Any],
 ) -> list[dict[str, Any]]:
     checks: list[dict[str, Any]] = []
-    mode = spec['mode']
 
     q_states = {s: int(indicators[s]['state'][-1]) for s in spec['q_seconds']}
     all_long = all(v == 1 for v in q_states.values())
     all_short = all(v == -1 for v in q_states.values())
     q_desc = ' / '.join(f"Q{s//60}={'BUY' if v==1 else ('SELL' if v==-1 else '无')}" for s, v in q_states.items())
-    if mode == -1:
-        q_pass, q_bias = all_short, ('SHORT' if all_short else 'NEUTRAL')
-    elif mode == 1:
-        q_pass, q_bias = all_long, ('LONG' if all_long else 'NEUTRAL')
-    else:
-        q_pass = all_long or all_short
-        q_bias = 'LONG' if all_long else ('SHORT' if all_short else 'NEUTRAL')
-    checks.append({'name': '多周期 Q-Trend 共振', 'category': '入场', 'passed': q_pass, 'bias': q_bias, 'detail': q_desc})
+    q_pass = all_long or all_short
+    q_bias = 'LONG' if all_long else ('SHORT' if all_short else 'NEUTRAL')
+    checks.append({'name': '多周期 Q-Trend 共振 (mult=0.8)', 'category': '入场', 'passed': q_pass, 'bias': q_bias, 'detail': q_desc})
 
     ms = spec['macd_seconds']
     dif = float(indicators[ms]['dif'][-1])
-    if mode == -1:
-        m_pass, m_bias = dif < 0, ('SHORT' if dif < 0 else 'NEUTRAL')
-    elif mode == 1:
-        m_pass, m_bias = dif > 0, ('LONG' if dif > 0 else 'NEUTRAL')
-    else:
-        m_pass = (dif > 0 and q_bias == 'LONG') or (dif < 0 and q_bias == 'SHORT') or (q_bias == 'NEUTRAL' and dif != 0)
-        m_bias = 'LONG' if dif > 0 else ('SHORT' if dif < 0 else 'NEUTRAL')
+    m_pass = (dif > 0 and q_bias == 'LONG') or (dif < 0 and q_bias == 'SHORT') or (q_bias == 'NEUTRAL' and dif != 0)
+    m_bias = 'LONG' if dif > 0 else ('SHORT' if dif < 0 else 'NEUTRAL')
     checks.append({
-        'name': f'M{ms//60} MACD DIF 方向',
+        'name': '1m MACD(8,21,5) DIF 方向',
         'category': '入场',
         'passed': m_pass,
         'bias': m_bias,
         'detail': f'当前 DIF = {dif:+.3f}（{"多头区" if dif > 0 else "空头区"}）',
     })
 
-    reg = spec['regime']
-    if reg == 'MOM240':
-        rv = int(native[14400]['MOM'][-1])
-        rb = 'LONG' if rv == 1 else ('SHORT' if rv == -1 else 'NEUTRAL')
-        rp = (rv == -1) if mode == -1 else ((rv == 1) if mode == 1 else (rv != 0 and (q_bias == 'NEUTRAL' or rb == q_bias)))
-        checks.append({
-            'name': '4H 动量顺势门控 (MOM240)',
-            'category': '顺势',
-            'passed': rp,
-            'bias': rb,
-            'detail': f'4H 动量方向：{"多头趋势(+1)" if rv == 1 else ("空头趋势(-1)" if rv == -1 else "盘整观望(0)")}',
-        })
-    elif reg == 'Q60':
-        rv = int(indicators[3600]['state'][-1])
-        rb = 'LONG' if rv == 1 else ('SHORT' if rv == -1 else 'NEUTRAL')
-        rp = (rv == -1) if mode == -1 else ((rv == 1) if mode == 1 else (rv != 0 and (q_bias == 'NEUTRAL' or rb == q_bias)))
-        checks.append({
-            'name': '1H Q-Trend 顺势门控 (Q60)',
-            'category': '顺势',
-            'passed': rp,
-            'bias': rb,
-            'detail': f'当前 Q60 = {"BUY 多头" if rv == 1 else ("SELL 空头" if rv == -1 else "无")}',
-        })
+    rv = int(indicators[3600]['state'][-1])
+    rb = 'LONG' if rv == 1 else ('SHORT' if rv == -1 else 'NEUTRAL')
+    rp = rv != 0 and (q_bias == 'NEUTRAL' or rb == q_bias)
+    checks.append({
+        'name': '1H Q-Trend 顺势门控 (Q60)',
+        'category': '顺势',
+        'passed': rp,
+        'bias': rb,
+        'detail': f'当前 Q60 = {"BUY 多头" if rv == 1 else ("SELL 空头" if rv == -1 else "无")}',
+    })
 
     atr5 = float(native[300]['atr'][-1])
     atr15 = float(native[900]['atr'][-1])
     sl_pts = risk_state['planned_next_sl_points']
     act_pts = risk_state['trail_activation_points']
     tr_pts = risk_state['current_trail_pullback_points']
-    tr_tf_s = '5mATR' if spec['trail_atr_tf'] == 0 else '15mATR'
     sl_min_pts = spec['sl_min_c'] / 100.0
     sl_max_pts = spec['sl_max_c'] / 100.0
     checks.append({
-        'name': '3.0×5mATR 动态点数初始止损',
+        'name': '3.0×5mATR14 动态点数初始止损',
         'category': '止损',
         'passed': True,
         'bias': 'NEUTRAL',
-        'detail': f'当前 5mATR = {atr5:.2f} 点 → 下笔初始止损 = {sl_pts:.2f} 点（限 {sl_min_pts:.2f} ~ {sl_max_pts:.2f} 点）',
+        'detail': f'当前 5mATR14 = {atr5:.2f} 点 → 下笔初始止损 = {sl_pts:.2f} 点（限 {sl_min_pts:.2f} ~ {sl_max_pts:.2f} 点）',
     })
-    mid_act_pts = spec.get('mid_act_c', 0) / 100.0
-    mid_lock_pts = spec.get('mid_lock_c', 0) / 100.0
-    mid_desc = (
-        f'先于满 {mid_act_pts:g} 点{"锁 +" + f"{mid_lock_pts:g}" + " 点保本" if mid_lock_pts > 0 else "缩损至 " + f"{mid_lock_pts:g}" + " 点"}；'
-        if mid_act_pts > 0 else ''
-    )
     checks.append({
-        'name': f'中段台阶 + ATR 动态点数回撤止盈 ({tr_tf_s})',
+        'name': '中段保本 + 15mATR 动态点数回撤止盈',
         'category': '止盈',
         'passed': True,
         'bias': 'NEUTRAL',
-        'detail': f'{mid_desc}满 {act_pts:g} 点后启动追踪，当前 {spec["trail_atr_mult"]:g}×{tr_tf_s} 回撤距离 = {tr_pts:.2f} 点（15mATR={atr15:.2f} 点，不封顶）',
+        'detail': f'满 15 点锁 +3 点保本；满 {act_pts:g} 点后按 1.5×15mATR14 回撤追踪（当前回撤 = {tr_pts:.2f} 点，15mATR14={atr15:.2f} 点，不封顶）',
     })
 
-    exs = spec['exit_seconds']
-    ex_st = int(indicators[exs]['state'][-1])
+    ex_st = int(indicators[1800]['state'][-1])
     checks.append({
-        'name': f'反向信号退出监控 (Q{exs//60})',
+        'name': '反向信号退出监控 (Q30)',
         'category': '退出',
         'passed': True,
         'bias': 'LONG' if ex_st == 1 else ('SHORT' if ex_st == -1 else 'NEUTRAL'),
-        'detail': f'当前 Q{exs//60} = {"BUY" if ex_st == 1 else "SELL"}（出现新反向信号时平仓）',
+        'detail': f'当前 Q30 = {"BUY" if ex_st == 1 else "SELL"}（出现新反向信号时强制平仓）',
     })
     return checks
 
@@ -937,7 +801,7 @@ def _resolve_window_start(period: str, window_days: int | None, min_ts: int, max
 
 
 class XauusdLiveService:
-    """Thread-safe, read-only live XAUUSD pure-points strategy & paper execution service."""
+    """Thread-safe, read-only live XAUUSD single-strategy pure-points paper execution service."""
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
@@ -955,10 +819,9 @@ class XauusdLiveService:
             with np.load(HISTORY_TAPE_PATH) as z:
                 times = z['times']
                 ohlc = z['ohlc']
-            cutoff = int(datetime(2026, 5, 1, tzinfo=TZ2).timestamp())
-            mask = times >= cutoff
-            self._base_times = times[mask].astype(np.int64)
-            self._base_ohlc = ohlc[mask].astype(np.float64)
+            # Use full 2025-06+ tape so path-dependent Q-Trend(period=200) on 1H/4H matches 18M backtest parity
+            self._base_times = times.astype(np.int64)
+            self._base_ohlc = ohlc.astype(np.float64)
         else:
             self._base_times = np.zeros(0, dtype=np.int64)
             self._base_ohlc = np.zeros((0, 4), dtype=np.float64)
@@ -1031,7 +894,7 @@ class XauusdLiveService:
         indicators: dict[int, dict[str, np.ndarray]] = {}
         for s in PERIODS:
             raw = _aggregate_bars(times, ohlc, s, offset_seconds=7200 if s == 14400 else 0)
-            indicators[s] = _calc_qtrend_and_macd(raw)
+            indicators[s] = _calc_qtrend_and_macd(raw, period=200, atr_period=14, mult=0.8, macd_fast=8, macd_slow=21, macd_sig=5)
         native: dict[int, dict[str, np.ndarray]] = {
             s: _calc_regime_cols(indicators[s], s) for s in (300, 900, 3600, 14400)
         }
@@ -1070,83 +933,16 @@ class XauusdLiveService:
                 w_feats[:, closing * 6 + 2 + col] = np.nan_to_num(v['adx'][ix], nan=20.0)
                 w_feats[:, closing * 6 + 4 + col] = np.nan_to_num(v['efficiency'][ix], nan=0.25)
 
-        single_ids = ('H_BI_ATR', 'A_BI_Q60_ATR', 'H_BI_UNI')
-        runs: dict[tuple[str, str], dict[str, Any]] = {}
-        for sid in single_ids:
-            sname = STRATEGY_META[sid]['short_name']
-            spec = STRATEGY_META[sid]['spec']
-            events, gate = _build_strategy_events(indicators, native, spec, w_start, w_end)
-            exec_idx = np.searchsorted(w_times, events[:, 0]) if len(events) else np.zeros(0, dtype=np.int64)
-            for sz_key, sz_cfg in SIZING_SPECS.items():
-                runs[(sid, sz_key)] = _run_pure_points_paper_engine(
-                    w_times, w_ohlc_c, w_feats, events, exec_idx, gate, spec,
-                    qty_oz=int(sz_cfg['qty_oz']), sub_code=sid, sub_name=sname,
-                )
+        meta = STRATEGY_META[PRIMARY_STRATEGY_ID]
+        events, gate = _build_strategy_events(indicators, native, meta['spec'], w_start, w_end)
+        exec_idx = np.searchsorted(w_times, events[:, 0]) if len(events) else np.zeros(0, dtype=np.int64)
 
-        # Dual portfolio combination: 50% H_BI_ATR + 50% A_BI_Q60_ATR
-        for sz_key in SIZING_SPECS:
-            members = STRATEGY_META['PORT_HA_DUAL']['members']
-            comb_eq = np.zeros(len(w_times), dtype=np.float64)
-            comb_bal = np.zeros(len(w_times), dtype=np.float64)
-            comb_pts = np.zeros(len(w_times), dtype=np.float64)
-            comb_trades: list[dict[str, Any]] = []
-            sub_positions: list[dict[str, Any]] = []
-            for m_id, wgt in members:
-                r = runs[(m_id, sz_key)]
-                comb_eq += wgt * r['curve']
-                comb_bal += wgt * r['balance_curve']
-                comb_pts += wgt * r['points_curve']
-                for tr in r['trades']:
-                    comb_trades.append({
-                        **tr,
-                        'points': round(tr['points'] * wgt, 2),
-                        'pnl_usd': round(tr['pnl_usd'] * wgt, 2),
-                        'weight_pct': int(wgt * 100),
-                    })
-                sub_positions.append({
-                    'id': m_id,
-                    'name': STRATEGY_META[m_id]['short_name'],
-                    'weight_pct': int(wgt * 100),
-                    'position': r['position'],
-                    'risk_state': r['risk_state'],
-                    'window_points': r['metrics']['net_points'],
-                    'window_pnl_usd': r['metrics']['net_pnl'],
-                    'window_trades': r['metrics']['trades'],
-                    'window_win_rate': r['metrics']['win_rate_pct'],
-                })
-            comb_trades.sort(key=lambda x: x['exit_ts'])
-            for idx_t, tr in enumerate(comb_trades, 1):
-                tr['id'] = idx_t
-            peaks_eq = np.maximum.accumulate(np.concatenate(([float(INITIAL_BALANCE_CENTS)], comb_eq)))
-            dd_p = float(np.max(1.0 - np.concatenate(([float(INITIAL_BALANCE_CENTS)], comb_eq)) / np.maximum(1.0, peaks_eq)) * 100.0)
-            pts_full = np.concatenate(([0.0], comb_pts))
-            dd_pts = float(np.max(np.maximum.accumulate(pts_full) - pts_full)) / 100.0
-            p_metrics = _compute_metrics(
-                w_times, comb_eq, int(round(comb_bal[-1])), float(comb_pts[-1]), dd_pts, comb_trades, dd_p
+        runs: dict[tuple[str, str], dict[str, Any]] = {}
+        for sz_key, sz_cfg in SIZING_SPECS.items():
+            runs[(PRIMARY_STRATEGY_ID, sz_key)] = _run_pure_points_paper_engine(
+                w_times, w_ohlc_c, w_feats, events, exec_idx, gate, meta['spec'],
+                qty_oz=int(sz_cfg['qty_oz']), sub_code=PRIMARY_STRATEGY_ID, sub_name=meta['short_name'],
             )
-            sl_pts_avg = round(float(np.mean([sp['risk_state']['planned_next_sl_points'] for sp in sub_positions])), 2)
-            tr_pts_avg = round(float(np.mean([sp['risk_state']['current_trail_pullback_points'] for sp in sub_positions])), 2)
-            runs[('PORT_HA_DUAL', sz_key)] = {
-                'curve': np.rint(comb_eq).astype(np.int64),
-                'balance_curve': np.rint(comb_bal).astype(np.int64),
-                'points_curve': np.rint(comb_pts).astype(np.int64),
-                'trades': comb_trades,
-                'position': None,
-                'sub_positions': sub_positions,
-                'metrics': p_metrics,
-                'risk_state': {
-                    'planned_next_sl_points': sl_pts_avg,
-                    'planned_next_lots': round(sum(sp['risk_state']['planned_next_lots'] * sp['weight_pct'] / 100.0 for sp in sub_positions), 2),
-                    'trail_activation_points': 19.0,
-                    'current_trail_pullback_points': tr_pts_avg,
-                    'trail_rule_short': f'H(满18点/2×5mATR) + A(满20点/1.5×15mATR)',
-                    'day_consec_losses': 0,
-                    'breaker_limit': None,
-                    'daily_breaker_active': False,
-                    'cooldown_remaining_min': 0.0,
-                    'planned_next_sl_usd': sl_pts_avg,
-                },
-            }
 
         q24_mask = times >= (latest_ts - 86400)
         q24_ohlc = ohlc[q24_mask]
@@ -1197,8 +993,8 @@ class XauusdLiveService:
             return 'BULL' if val == 1 else ('BEAR' if val == -1 else 'NEUTRAL')
 
         regime_states = [
-            {'name': '4H 动量 (MOM240)', 'state': _reg_label(int(native[14400]['MOM'][-1]))},
             {'name': '1H Q趋势 (Q60)', 'state': _reg_label(int(indicators[3600]['state'][-1]))},
+            {'name': '30m 退出趋势 (Q30)', 'state': _reg_label(int(indicators[1800]['state'][-1]))},
             {'name': '4H Q趋势 (Q240)', 'state': _reg_label(int(indicators[14400]['state'][-1]))},
             {'name': '日线均线 (MAD)', 'state': _reg_label(int(native[86400]['MA'][-1]))},
         ]
@@ -1228,33 +1024,30 @@ class XauusdLiveService:
     def list_strategies(self, sizing: str = 'lot005', period: str = 'dec_live', window_days: int | None = None) -> dict[str, Any]:
         sz_key = _normalize_sizing(sizing)
         bundle = self._compute_bundle(period, window_days)
-        items = []
-        for sid, meta in STRATEGY_META.items():
-            run = bundle['runs'][(sid, sz_key)]
-            pos = run['position']
-            active_subs = sum(1 for sp in run.get('sub_positions', []) if sp['position'] is not None) if sid == 'PORT_HA_DUAL' else (1 if pos else 0)
-            items.append({
-                'id': sid,
+        meta = STRATEGY_META[PRIMARY_STRATEGY_ID]
+        run = bundle['runs'][(PRIMARY_STRATEGY_ID, sz_key)]
+        pos = run['position']
+        return {
+            'meta': self._build_meta(bundle),
+            'quote': bundle['quote'],
+            'strategies': [{
+                'id': PRIMARY_STRATEGY_ID,
                 'name': meta['name'],
                 'short_name': meta['short_name'],
                 'badge': meta['badge'],
                 'mode': meta['mode'],
                 'mode_label': meta['mode_label'],
                 'summary': meta['summary'],
-                'active_positions': active_subs,
-                'current_side': pos['side'] if pos else ('PORTFOLIO' if active_subs > 0 else 'FLAT'),
+                'active_positions': 1 if pos else 0,
+                'current_side': pos['side'] if pos else 'FLAT',
                 'window_metrics': run['metrics'],
                 'benchmark_18m': _benchmark_for_sizing(meta['base_18m'], sz_key),
-            })
-        return {
-            'meta': self._build_meta(bundle),
-            'quote': bundle['quote'],
-            'strategies': items,
+            }],
         }
 
     def get_snapshot(
         self,
-        strategy_id: str = 'H_BI_ATR',
+        strategy_id: str = PRIMARY_STRATEGY_ID,
         sizing: str = 'lot005',
         timeframe: str = '15m',
         bars: int = 1200,
@@ -1382,57 +1175,33 @@ class XauusdLiveService:
                 'points': round(float(pts_curve[-1]) / 100.0, 2),
             })
 
-        if sid_norm == 'PORT_HA_DUAL':
-            cond_checks = []
-            for sp in run['sub_positions']:
-                p_obj = sp['position']
-                cond_checks.append({
-                    'name': f"{sp['name']} ({sp['weight_pct']}%)",
-                    'category': '子仓',
-                    'passed': True,
-                    'bias': p_obj['side'] if p_obj else 'NEUTRAL',
-                    'detail': (
-                        f"持{'多' if p_obj['side']=='LONG' else '空'} {p_obj['lots']}手 @ {p_obj['entry_price']:.2f}，"
-                        f"保护线 {p_obj['current_stop_price']:.2f}，浮盈 {p_obj['floating_points']:+.2f}点 (${p_obj['floating_pnl_usd']:+.2f})"
-                        if p_obj else
-                        f"空仓待机（区间净赚 {sp['window_points']:+.2f} 点 / ${sp['window_pnl_usd']:+.2f} · {sp['window_trades']}笔）"
-                    ),
-                })
-            active_n = sum(1 for sp in run['sub_positions'] if sp['position'] is not None)
-            status = 'PORTFOLIO_ACTIVE' if active_n > 0 else 'FLAT_READY'
-            status_label = f'双主力运行中（{active_n}/2 子策略持仓）' if active_n > 0 else '双主力监控中（空仓等待共振信号）'
+        cond_checks = _build_condition_checks(
+            meta_cfg['spec'], bundle['indicators'], bundle['native'], run['risk_state']
+        )
+        if pos is not None:
+            status = 'HOLDING_LONG' if pos['side'] == 'LONG' else 'HOLDING_SHORT'
+            status_label = f"模拟持{'多' if pos['side'] == 'LONG' else '空'} {pos['lots']} 手（{'15mATR 动态回撤追踪已激活' if pos['trail_active'] else ('中段 +3 点保本已激活' if pos['locked_points'] > 0 else '初始 3×5mATR 点数止损保护中')}）"
         else:
-            cond_checks = _build_condition_checks(
-                meta_cfg['spec'], bundle['indicators'], bundle['native'], run['risk_state']
-            )
-            if pos is not None:
-                status = 'HOLDING_LONG' if pos['side'] == 'LONG' else 'HOLDING_SHORT'
-                status_label = f"模拟持{'多' if pos['side'] == 'LONG' else '空'} {pos['lots']} 手（{'ATR动态回撤追踪已激活' if pos['trail_active'] else '初始 3×5mATR 点数止损保护中'}）"
-            else:
-                trend_ok = all(c['passed'] for c in cond_checks if c['category'] == '顺势')
-                status = 'FLAT_READY' if trend_ok else 'FLAT_FILTERED'
-                status_label = '空仓待机（大周期顺势已就绪，等待 Q+MACD 新共振入场）' if trend_ok else '空仓观望（当前大周期处于盘整或反向，拦截逆势单）'
+            trend_ok = all(c['passed'] for c in cond_checks if c['category'] == '顺势')
+            status = 'FLAT_READY' if trend_ok else 'FLAT_FILTERED'
+            status_label = '空仓待机（1H 顺势已就绪，等待 Q1+Q5+Q15+MACD 新共振入场）' if trend_ok else '空仓观望（当前小周期与 1H 大势反向，拦截逆势单）'
 
-        strategy_cards = []
-        for sid, m in STRATEGY_META.items():
-            sr = bundle['runs'][(sid, sz_key)]
-            sp_pos = sr['position']
-            bm = _benchmark_for_sizing(m['base_18m'], sz_key)
-            strategy_cards.append({
-                'id': sid,
-                'name': m['name'],
-                'short_name': m['short_name'],
-                'badge': m['badge'],
-                'mode': m['mode'],
-                'mode_label': m['mode_label'],
-                'current_side': sp_pos['side'] if sp_pos else ('PORTFOLIO' if sid == 'PORT_HA_DUAL' and any(x['position'] for x in sr['sub_positions']) else 'FLAT'),
-                'window_points': sr['metrics']['net_points'],
-                'window_pnl': sr['metrics']['net_pnl'],
-                'window_dd': sr['metrics']['max_dd_pct'],
-                'window_trades': sr['metrics']['trades'],
-                'sharpe_18m': bm['sharpe'],
-                'points_18m': bm['net_points'],
-            })
+        bm = _benchmark_for_sizing(meta_cfg['base_18m'], sz_key)
+        strategy_cards = [{
+            'id': sid_norm,
+            'name': meta_cfg['name'],
+            'short_name': meta_cfg['short_name'],
+            'badge': meta_cfg['badge'],
+            'mode': meta_cfg['mode'],
+            'mode_label': meta_cfg['mode_label'],
+            'current_side': pos['side'] if pos else 'FLAT',
+            'window_points': run['metrics']['net_points'],
+            'window_pnl': run['metrics']['net_pnl'],
+            'window_dd': run['metrics']['max_dd_pct'],
+            'window_trades': run['metrics']['trades'],
+            'sharpe_18m': bm['sharpe'],
+            'points_18m': bm['net_points'],
+        }]
 
         return {
             'meta': self._build_meta(bundle),
@@ -1442,6 +1211,7 @@ class XauusdLiveService:
                 'name': meta_cfg['name'],
                 'short_name': meta_cfg['short_name'],
                 'badge': meta_cfg['badge'],
+                'params_tag': meta_cfg['params_tag'],
                 'mode': meta_cfg['mode'],
                 'mode_label': meta_cfg['mode_label'],
                 'sizing': sz_key,
@@ -1449,7 +1219,7 @@ class XauusdLiveService:
                 'usd_per_point': SIZING_SPECS[sz_key]['usd_per_point'],
                 'summary': meta_cfg['summary'],
                 'rules': meta_cfg['rules'],
-                'benchmark_18m': _benchmark_for_sizing(meta_cfg['base_18m'], sz_key),
+                'benchmark_18m': bm,
             },
             'strategy_cards': strategy_cards,
             'signal_matrix': bundle['signal_matrix'],
@@ -1459,7 +1229,7 @@ class XauusdLiveService:
                 'status': status,
                 'status_label': status_label,
                 'position': pos,
-                'sub_positions': run.get('sub_positions', []),
+                'sub_positions': [],
                 'risk_state': run['risk_state'],
             },
             'metrics': run['metrics'],
