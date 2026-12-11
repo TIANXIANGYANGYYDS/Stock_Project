@@ -27,6 +27,8 @@ from app.quant.research.factors import FactorBar, _adx, _atr, _true_ranges
 
 logger = logging.getLogger(__name__)
 
+from app.services.xauusd_tick_feed import XauusdTickFeed
+
 UTC = timezone.utc
 TZ2 = timezone(timedelta(hours=2))
 BJ = timezone(timedelta(hours=8))
@@ -209,28 +211,59 @@ def _aggregate_bars(times: np.ndarray, ohlc: np.ndarray, seconds: int, offset_se
     }
 
 
-def _build_forming_bar(times: np.ndarray, ohlc: np.ndarray, seconds: int, last_completed_end: int, last_q_state: str) -> dict[str, Any] | None:
-    """Aggregate any 1m bars in the currently in-progress bucket (>= last_completed_end) for live chart display."""
-    if seconds <= 60 or len(times) == 0:
+def _build_forming_bar(
+    times: np.ndarray,
+    ohlc: np.ndarray,
+    seconds: int,
+    last_completed_end: int,
+    last_q_state: str,
+    live_ticks: list[tuple[int, int, int]] | None = None,
+) -> dict[str, Any] | None:
+    """Aggregate any 1m bars + live second-level ticks in the currently in-progress bucket."""
+    if len(times) == 0:
         return None
     offset = 7200 if seconds == 14400 else 0
     latest_ts = int(times[-1])
+    if live_ticks:
+        latest_ts = max(latest_ts, int(live_ticks[-1][0] // 1000))
     cur_bucket_start = ((latest_ts + offset) // seconds) * seconds - offset
     if cur_bucket_start < last_completed_end:
         return None
     idx = np.searchsorted(times, cur_bucket_start, side='left')
-    if idx >= len(times):
+    seg = ohlc[idx:] if idx < len(times) else np.zeros((0, 4), dtype=np.float64)
+    tick_mids = [
+        (bc + ac) / 200.0
+        for ts_ms, bc, ac in (live_ticks or [])
+        if (ts_ms // 1000) >= cur_bucket_start and (ts_ms // 1000) >= (int(times[-1]) + 60)
+    ]
+    if len(seg) == 0 and not tick_mids:
         return None
-    seg = ohlc[idx:]
+    if len(seg) > 0:
+        o = float(seg[0, 0])
+        h = float(seg[:, 1].max())
+        l = float(seg[:, 2].min())
+        c = float(seg[-1, 3])
+        mcnt = int(len(seg))
+        if tick_mids:
+            h = max(h, max(tick_mids))
+            l = min(l, min(tick_mids))
+            c = tick_mids[-1]
+    else:
+        o = tick_mids[0]
+        h = max(tick_mids)
+        l = min(tick_mids)
+        c = tick_mids[-1]
+        mcnt = 0
     return {
         'time': int(cur_bucket_start),
-        'open': round(float(seg[0, 0]), 2),
-        'high': round(float(seg[:, 1].max()), 2),
-        'low': round(float(seg[:, 2].min()), 2),
-        'close': round(float(seg[-1, 3]), 2),
+        'open': round(o, 2),
+        'high': round(h, 2),
+        'low': round(l, 2),
+        'close': round(c, 2),
         'q_state': last_q_state,
         'is_forming': True,
-        'minute_count': int(len(seg)),
+        'minute_count': mcnt,
+        'tick_count': len(tick_mids),
     }
 
 
@@ -415,6 +448,7 @@ def _run_pure_points_paper_engine(
     qty_oz: int,
     sub_code: str = '',
     sub_name: str = '',
+    minute_ticks: dict[int, list[tuple[int, int, int]]] | None = None,
 ) -> dict[str, Any]:
     """Strictly causal 1-minute pure-gold-points execution engine."""
     n = len(times)
@@ -529,26 +563,48 @@ def _run_pure_points_paper_engine(
                     trail_active = False
             cursor += 1
 
-        # 3. Intrabar protective check & causal minute-close protection update
+        # 3. Intrabar protective check & causal protection update
+        # When real second-level Bid/Ask ticks exist for this minute, replay them chronologically!
         if side != 0:
-            adverse = (l if side == 1 else h) - side * HALF_SPREAD_CENTS
-            favorable = (h if side == 1 else l) - side * HALF_SPREAD_CENTS
-            worst = side * (adverse - entry)
-            best = side * (favorable - entry)
-            if worst <= stop_profit:
-                r_code = 4 if stop_profit == -sl0 else (7 if trail_active else 9)
-                _close_trade(i, entry + side * stop_profit, r_code)
+            ticks_here = minute_ticks.get(int(times[i])) if minute_ticks else None
+            if ticks_here:
+                trail_dist_c = int(math.ceil(trail_mult * float(features[i, 6 + trail_tf])))
+                for _ts_ms, bid_c, ask_c in ticks_here:
+                    exit_q = bid_c if side == 1 else ask_c
+                    t_prof = side * (exit_q - entry)
+                    if t_prof <= stop_profit:
+                        r_code = 4 if stop_profit == -sl0 else (7 if trail_active else 9)
+                        _close_trade(i, exit_q, r_code)
+                        break
+                    if t_prof > mfe:
+                        mfe = t_prof
+                    if mid_act_c > 0 and mfe >= mid_act_c and mid_lock_c > stop_profit:
+                        stop_profit = mid_lock_c
+                    if mfe >= act_c:
+                        trail_active = True
+                    if trail_active:
+                        cand = mfe - trail_dist_c
+                        if cand > stop_profit:
+                            stop_profit = cand
             else:
-                if best > mfe:
-                    mfe = best
-                if mid_act_c > 0 and mfe >= mid_act_c and mid_lock_c > stop_profit:
-                    stop_profit = mid_lock_c
-                if mfe >= act_c:
-                    trail_active = True
-                if trail_active:
-                    cand = mfe - int(math.ceil(trail_mult * float(features[i, 6 + trail_tf])))
-                    if cand > stop_profit:
-                        stop_profit = cand
+                adverse = (l if side == 1 else h) - side * HALF_SPREAD_CENTS
+                favorable = (h if side == 1 else l) - side * HALF_SPREAD_CENTS
+                worst = side * (adverse - entry)
+                best = side * (favorable - entry)
+                if worst <= stop_profit:
+                    r_code = 4 if stop_profit == -sl0 else (7 if trail_active else 9)
+                    _close_trade(i, entry + side * stop_profit, r_code)
+                else:
+                    if best > mfe:
+                        mfe = best
+                    if mid_act_c > 0 and mfe >= mid_act_c and mid_lock_c > stop_profit:
+                        stop_profit = mid_lock_c
+                    if mfe >= act_c:
+                        trail_active = True
+                    if trail_active:
+                        cand = mfe - int(math.ceil(trail_mult * float(features[i, 6 + trail_tf])))
+                        if cand > stop_profit:
+                            stop_profit = cand
 
         # 4. Mark-to-market equity & cumulative gold points
         float_pts_c = side * ((c - side * HALF_SPREAD_CENTS) - entry) if side != 0 else 0
@@ -803,7 +859,7 @@ def _resolve_window_start(period: str, window_days: int | None, min_ts: int, max
 class XauusdLiveService:
     """Thread-safe, read-only live XAUUSD single-strategy pure-points paper execution service."""
 
-    def __init__(self) -> None:
+    def __init__(self, tick_feed: XauusdTickFeed | None = None) -> None:
         self._lock = threading.Lock()
         self._base_times: np.ndarray | None = None
         self._base_ohlc: np.ndarray | None = None
@@ -811,6 +867,7 @@ class XauusdLiveService:
         self._tape_cache_ts: int = 0
         self._tape_cache_ind: tuple[np.ndarray, np.ndarray, str, dict[int, dict[str, np.ndarray]], dict[int, dict[str, np.ndarray]]] | None = None
         self._bundle_cache: dict[tuple[int, str], dict[str, Any]] = {}
+        self._tick_feed = tick_feed or XauusdTickFeed()
 
     def _ensure_base_history(self) -> tuple[np.ndarray, np.ndarray]:
         if self._base_times is not None and self._base_ohlc is not None:
@@ -937,11 +994,13 @@ class XauusdLiveService:
         events, gate = _build_strategy_events(indicators, native, meta['spec'], w_start, w_end)
         exec_idx = np.searchsorted(w_times, events[:, 0]) if len(events) else np.zeros(0, dtype=np.int64)
 
+        minute_ticks = self._tick_feed.get_minute_tick_map(w_start)
         runs: dict[tuple[str, str], dict[str, Any]] = {}
         for sz_key, sz_cfg in SIZING_SPECS.items():
             runs[(PRIMARY_STRATEGY_ID, sz_key)] = _run_pure_points_paper_engine(
                 w_times, w_ohlc_c, w_feats, events, exec_idx, gate, meta['spec'],
                 qty_oz=int(sz_cfg['qty_oz']), sub_code=PRIMARY_STRATEGY_ID, sub_name=meta['short_name'],
+                minute_ticks=minute_ticks,
             )
 
         q24_mask = times >= (latest_ts - 86400)
@@ -1088,10 +1147,15 @@ class XauusdLiveService:
                 'is_forming': False,
             })
 
-        if end_idx == n_ind and tf_sec > 60 and n_ind > 0:
+        live_tick = self._tick_feed.get_latest_tick()
+        live_ticks_tail = self._tick_feed.get_ticks_after(int(bundle['latest_ts']) + 60)
+
+        if end_idx == n_ind and n_ind > 0:
             last_end = int(ind['end'][-1])
             last_q = candles[-1]['q_state'] if candles else 'NONE'
-            forming = _build_forming_bar(bundle['times'], bundle['ohlc'], tf_sec, last_end, last_q)
+            forming = _build_forming_bar(
+                bundle['times'], bundle['ohlc'], tf_sec, last_end, last_q, live_ticks=live_ticks_tail
+            )
             if forming is not None:
                 candles.append(forming)
 
@@ -1203,9 +1267,15 @@ class XauusdLiveService:
             'points_18m': bm['net_points'],
         }]
 
+        quote_out, pos_out, metrics_out = self._apply_live_tick_overlay(
+            bundle['quote'], pos, run['metrics'], sz_key, live_tick
+        )
+        strategy_cards[0]['window_points'] = metrics_out['net_points']
+        strategy_cards[0]['window_pnl'] = metrics_out['net_pnl']
+
         return {
-            'meta': self._build_meta(bundle),
-            'quote': bundle['quote'],
+            'meta': self._build_meta(bundle, live_tick),
+            'quote': quote_out,
             'strategy': {
                 'id': sid_norm,
                 'name': meta_cfg['name'],
@@ -1228,11 +1298,11 @@ class XauusdLiveService:
             'live_execution': {
                 'status': status,
                 'status_label': status_label,
-                'position': pos,
+                'position': pos_out,
                 'sub_positions': [],
                 'risk_state': run['risk_state'],
             },
-            'metrics': run['metrics'],
+            'metrics': metrics_out,
             'timeframe': timeframe,
             'candles': candles,
             'markers': markers,
@@ -1240,20 +1310,156 @@ class XauusdLiveService:
             'trades': list(reversed(run['trades'][-250:])),
         }
 
-    def _build_meta(self, bundle: dict[str, Any]) -> dict[str, Any]:
+    @staticmethod
+    def _apply_live_tick_overlay(
+        base_quote: dict[str, Any],
+        base_pos: dict[str, Any] | None,
+        base_metrics: dict[str, Any],
+        sz_key: str,
+        live_tick: dict[str, Any] | None,
+    ) -> tuple[dict[str, Any], dict[str, Any] | None, dict[str, Any]]:
+        quote_out = dict(base_quote)
+        pos_out = dict(base_pos) if base_pos is not None else None
+        metrics_out = dict(base_metrics)
+        if not live_tick or not live_tick.get('is_fresh'):
+            quote_out['is_live_tick'] = False
+            quote_out['tick_source'] = 'MongoDB 1m'
+            return quote_out, pos_out, metrics_out
+
+        mid = float(live_tick['mid'])
+        bid = float(live_tick['bid'])
+        ask = float(live_tick['ask'])
+        spread = float(live_tick['spread'])
+        open_24h = float(quote_out['open_24h'])
+        chg_24h = mid - open_24h
+        quote_out.update({
+            'mid': round(mid, 2),
+            'bid': round(bid, 2),
+            'ask': round(ask, 2),
+            'spread': round(spread, 2),
+            'high_24h': round(max(float(quote_out['high_24h']), mid), 2),
+            'low_24h': round(min(float(quote_out['low_24h']), mid), 2),
+            'change_24h_usd': round(chg_24h, 2),
+            'change_24h_points': round(chg_24h, 2),
+            'change_24h_pct': round(100.0 * chg_24h / open_24h, 2) if open_24h > 0 else 0.0,
+            'is_live_tick': True,
+            'tick_source': live_tick['source'],
+        })
+
+        if pos_out is not None:
+            side_num = 1 if pos_out['side'] == 'LONG' else -1
+            cur_exit = bid if side_num == 1 else ask
+            old_fl_pts = float(pos_out['floating_points'])
+            new_fl_pts = round(side_num * (cur_exit - float(pos_out['entry_price'])), 2)
+            usd_per_pt = float(SIZING_SPECS[sz_key]['usd_per_point'])
+            new_fl_usd = round(new_fl_pts * usd_per_pt, 2)
+            delta_pts = new_fl_pts - old_fl_pts
+            delta_usd = delta_pts * usd_per_pt
+            pos_out['current_exit_quote'] = round(cur_exit, 2)
+            pos_out['floating_points'] = new_fl_pts
+            pos_out['floating_pnl_usd'] = new_fl_usd
+            if new_fl_pts > float(pos_out['mfe_points']):
+                pos_out['mfe_points'] = new_fl_pts
+                pos_out['mfe_usd'] = new_fl_pts
+            pos_out['holding_minutes'] = round(max(float(pos_out['holding_minutes']), (live_tick['ts'] - int(pos_out['entry_ts'])) / 60.0), 1)
+
+            metrics_out['net_points'] = round(float(metrics_out['net_points']) + delta_pts, 2)
+            metrics_out['net_pnl'] = round(float(metrics_out['net_pnl']) + delta_usd, 2)
+            metrics_out['equity'] = round(float(metrics_out['equity']) + delta_usd, 2)
+            metrics_out['ret_pct'] = round(float(metrics_out['net_pnl']) / 10.0, 2)
+
+        return quote_out, pos_out, metrics_out
+
+    def get_live_tick(
+        self,
+        sizing: str = 'lot005',
+        timeframe: str = '15m',
+        period: str = 'dec_live',
+        window_days: int | None = None,
+    ) -> dict[str, Any]:
+        """Ultra-lightweight (<5ms) second-level quote, forming candle, and live floating PnL endpoint."""
+        sz_key = _normalize_sizing(sizing)
+        if timeframe not in TF_MAP:
+            raise ValueError(f'timeframe 仅支持 {", ".join(TF_MAP.keys())}')
+
+        # Prefer already-cached bundle so 1.5s polling never triggers MongoDB/indicator recompute
+        bundle = None
+        with self._lock:
+            if self._tape_cache_ts > 0:
+                p_key = period if period in PERIOD_PRESETS else f'd{window_days or 14}'
+                bundle = self._bundle_cache.get((self._tape_cache_ts, p_key))
+        if bundle is None:
+            bundle = self._compute_bundle(period, window_days)
+
+        live_tick = self._tick_feed.get_latest_tick()
+        live_ticks_tail = self._tick_feed.get_ticks_after(int(bundle['latest_ts']) + 60)
+        run = bundle['runs'][(PRIMARY_STRATEGY_ID, sz_key)]
+        quote_out, pos_out, metrics_out = self._apply_live_tick_overlay(
+            bundle['quote'], run['position'], run['metrics'], sz_key, live_tick
+        )
+
+        tf_sec = TF_MAP[timeframe]
+        ind = bundle['indicators'][tf_sec]
+        forming = None
+        if len(ind['end']) > 0:
+            last_st = int(ind['state'][-1])
+            last_q = 'BUY' if last_st == 1 else ('SELL' if last_st == -1 else 'NONE')
+            forming = _build_forming_bar(
+                bundle['times'], bundle['ohlc'], tf_sec, int(ind['end'][-1]), last_q, live_ticks=live_ticks_tail
+            )
+
+        meta = self._build_meta(bundle, live_tick)
+        return {
+            'meta': {
+                'updated_at_epoch': meta['updated_at_epoch'],
+                'updated_at_bj': meta['updated_at_bj'],
+                'latest_bar_age_seconds': meta['latest_bar_age_seconds'],
+                'is_live_fresh': meta['is_live_fresh'],
+                'is_tick_live': meta['is_tick_live'],
+                'data_source': meta['data_source'],
+                'spread_points': meta['spread_points'],
+                'latest_1m_epoch': int(bundle['latest_ts']),
+            },
+            'quote': quote_out,
+            'position': pos_out,
+            'metrics': {
+                'net_points': metrics_out['net_points'],
+                'net_pnl': metrics_out['net_pnl'],
+                'equity': metrics_out['equity'],
+                'ret_pct': metrics_out['ret_pct'],
+            },
+            'forming_candle': forming,
+        }
+
+    def _build_meta(self, bundle: dict[str, Any], live_tick: dict[str, Any] | None = None) -> dict[str, Any]:
         latest_end = bundle['latest_ts'] + 60
-        age_sec = max(0, int(time.time()) - latest_end)
+        is_tick_live = bool(live_tick and live_tick.get('is_fresh'))
+        if is_tick_live and live_tick is not None:
+            upd_epoch = int(live_tick['ts'])
+            upd_bj = str(live_tick['updated_at_bj'])
+            upd_utc2 = str(live_tick['updated_at_utc2'])
+            age_sec = int(round(float(live_tick['age_seconds'])))
+            spread_pts = float(live_tick['spread'])
+            src_label = f"{live_tick['source']} + 1m 历史预热"
+        else:
+            upd_epoch = latest_end
+            upd_bj = _fmt_ts(latest_end, BJ)
+            upd_utc2 = _fmt_ts(latest_end, TZ2)
+            age_sec = max(0, int(time.time()) - latest_end)
+            spread_pts = 0.50
+            src_label = bundle['src_label']
         window_days = max(1, round((bundle['w_end'] - bundle['w_start']) / 86400))
         return {
             'symbol': 'XAUUSD',
-            'updated_at_epoch': latest_end,
-            'updated_at_utc2': _fmt_ts(latest_end, TZ2),
-            'updated_at_bj': _fmt_ts(latest_end, BJ),
+            'updated_at_epoch': upd_epoch,
+            'updated_at_utc2': upd_utc2,
+            'updated_at_bj': upd_bj,
             'latest_bar_age_seconds': age_sec,
-            'is_live_fresh': age_sec <= 300,
-            'data_source': bundle['src_label'],
-            'spread_points': 0.50,
-            'spread_usd': 0.50,
+            'is_live_fresh': is_tick_live or (age_sec <= 300),
+            'is_tick_live': is_tick_live,
+            'data_source': src_label,
+            'spread_points': spread_pts,
+            'spread_usd': spread_pts,
             'period': bundle['period_key'],
             'period_label': bundle['period_label'],
             'window_days': window_days,

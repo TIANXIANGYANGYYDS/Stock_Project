@@ -59,3 +59,20 @@ async def get_xauusd_snapshot(
     except LookupError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
     return {'data': data}
+
+
+@router.get('/live-tick')
+async def get_xauusd_live_tick(
+    sizing: SizingParam = Query('lot005'),
+    timeframe: Literal['1m', '5m', '15m', '30m', '1h', '4h'] = Query('15m'),
+    period: str = Query('dec_live', max_length=24),
+    window_days: int | None = Query(None, ge=3, le=200),
+    service: XauusdLiveService = Depends(get_xauusd_service),
+):
+    try:
+        data = await asyncio.to_thread(service.get_live_tick, sizing, timeframe, period, window_days)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except LookupError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    return {'data': data}
