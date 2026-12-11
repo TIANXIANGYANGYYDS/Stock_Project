@@ -33,6 +33,10 @@ def test_xauusd_single_strategy_pure_points_and_lot_scaling():
     assert 'MACD(8,21,5)' in s05['strategy']['params_tag']
     assert len(s05['signal_matrix']) == 6
     assert s05['candles'][-1]['close'] == pytest.approx(s05['quote']['mid'], abs=1e-6)
+    assert s05['candles'][-2]['qt_mid'] is not None
+    assert s05['candles'][-2]['macd_dif'] is not None
+    assert s05['candles'][-2]['atr'] is not None
+    assert len(s05['signal_proximity']['items']) == 5
 
     # Pure gold points invariant across lot sizes; USD PnL scales 1x : 5x : 10x
     assert s01['metrics']['net_points'] == pytest.approx(s05['metrics']['net_points'], abs=1e-6)

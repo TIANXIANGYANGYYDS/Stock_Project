@@ -291,6 +291,9 @@ def _calc_qtrend_and_macd(
     sources = (o + h + l + c) * 0.25
     state = np.zeros(n, dtype=np.int8)
     signal = np.zeros(n, dtype=np.int8)
+    m_arr = np.full(n, np.nan, dtype=np.float64)
+    upper_arr = np.full(n, np.nan, dtype=np.float64)
+    lower_arr = np.full(n, np.nan, dtype=np.float64)
     last_m: float | None = None
     last_state = 0
 
@@ -316,6 +319,10 @@ def _calc_qtrend_and_macd(
         sig = 1 if (up and last_state != 0 and last_state != 1) else (-1 if (down and last_state != 0 and last_state != -1) else 0)
         state[i] = cur_state
         signal[i] = sig
+        m_arr[i] = m
+        if eps is not None:
+            upper_arr[i] = m + eps
+            lower_arr[i] = m - eps
         last_m = m
         last_state = cur_state
 
@@ -334,7 +341,17 @@ def _calc_qtrend_and_macd(
             dif[i] = fast[i] - slow[i]
             dea[i] = dea[i - 1] + ad * (dif[i] - dea[i - 1])
 
-    return {**bars, 'state': state, 'signal': signal, 'dif': dif, 'dea': dea}
+    return {
+        **bars,
+        'state': state,
+        'signal': signal,
+        'dif': dif,
+        'dea': dea,
+        'atr': atr,
+        'm': m_arr,
+        'upper': upper_arr,
+        'lower': lower_arr,
+    }
 
 
 def _calc_regime_cols(v: dict[str, np.ndarray], seconds: int) -> dict[str, np.ndarray]:
@@ -844,6 +861,131 @@ def _build_condition_checks(
     return checks
 
 
+def _safe_round(val: float, digits: int = 2) -> float | None:
+    if val is None or (isinstance(val, float) and (math.isnan(val) or math.isinf(val))):
+        return None
+    return round(float(val), digits)
+
+
+def _build_signal_proximity(
+    indicators: dict[int, dict[str, np.ndarray]],
+    live_mid: float,
+    position: dict[str, Any] | None,
+    risk_state: dict[str, Any],
+) -> dict[str, Any]:
+    """Build intuitive signal-proximity radar showing how close we are to an entry or exit."""
+    q60 = int(indicators[3600]['state'][-1])
+    q30 = int(indicators[1800]['state'][-1])
+    q15 = int(indicators[900]['state'][-1])
+    q5 = int(indicators[300]['state'][-1])
+    q1 = int(indicators[60]['state'][-1])
+    dif1 = float(indicators[60]['dif'][-1])
+
+    target_dir = q60 if q60 != 0 else (1 if dif1 >= 0 else -1)
+    target_side = 'LONG' if target_dir == 1 else 'SHORT'
+    side_cn = '做多' if target_dir == 1 else '做空'
+
+    def _dist_hint(sec: int, st: int) -> str:
+        if st == target_dir:
+            return '已同向'
+        ind = indicators[sec]
+        up = float(ind['upper'][-1])
+        lo = float(ind['lower'][-1])
+        if target_dir == 1 and not math.isnan(up):
+            gap = max(0.0, up - live_mid)
+            return f'距翻多 +{gap:.1f}点'
+        if target_dir == -1 and not math.isnan(lo):
+            gap = max(0.0, live_mid - lo)
+            return f'距翻空 -{gap:.1f}点'
+        return '等待翻转'
+
+    items = [
+        {
+            'key': 'Q60',
+            'label': '1H 顺势 (Q60)',
+            'passed': q60 != 0,
+            'bias': 'LONG' if q60 == 1 else ('SHORT' if q60 == -1 else 'NEUTRAL'),
+            'value': '多头' if q60 == 1 else ('空头' if q60 == -1 else '观望'),
+            'hint': f'主方向：{side_cn}' if q60 != 0 else '无趋势',
+        },
+        {
+            'key': 'Q15',
+            'label': '15m Q-Trend',
+            'passed': q15 == target_dir,
+            'bias': 'LONG' if q15 == 1 else ('SHORT' if q15 == -1 else 'NEUTRAL'),
+            'value': 'BUY' if q15 == 1 else ('SELL' if q15 == -1 else '无'),
+            'hint': _dist_hint(900, q15),
+        },
+        {
+            'key': 'Q5',
+            'label': '5m Q-Trend',
+            'passed': q5 == target_dir,
+            'bias': 'LONG' if q5 == 1 else ('SHORT' if q5 == -1 else 'NEUTRAL'),
+            'value': 'BUY' if q5 == 1 else ('SELL' if q5 == -1 else '无'),
+            'hint': _dist_hint(300, q5),
+        },
+        {
+            'key': 'Q1',
+            'label': '1m Q-Trend',
+            'passed': q1 == target_dir,
+            'bias': 'LONG' if q1 == 1 else ('SHORT' if q1 == -1 else 'NEUTRAL'),
+            'value': 'BUY' if q1 == 1 else ('SELL' if q1 == -1 else '无'),
+            'hint': _dist_hint(60, q1),
+        },
+        {
+            'key': 'MACD',
+            'label': '1m MACD(8,21,5)',
+            'passed': (dif1 > 0 and target_dir == 1) or (dif1 < 0 and target_dir == -1),
+            'bias': 'LONG' if dif1 > 0 else ('SHORT' if dif1 < 0 else 'NEUTRAL'),
+            'value': f'DIF {dif1:+.2f}',
+            'hint': '已同向' if ((dif1 > 0 and target_dir == 1) or (dif1 < 0 and target_dir == -1)) else ('待翻正' if target_dir == 1 else '待翻负'),
+        },
+    ]
+
+    matched = sum(1 for it in items if it['passed'])
+    missing = [it['label'] for it in items if not it['passed']]
+
+    if position is not None:
+        mfe = float(position['mfe_points'])
+        fl = float(position['floating_points'])
+        p_side_cn = '持多' if position['side'] == 'LONG' else '持空'
+        q30_ok = (position['side'] == 'LONG' and q30 == 1) or (position['side'] == 'SHORT' and q30 == -1)
+        q30_txt = 'Q30仍顺向' if q30_ok else '留意Q30反向退出'
+        if position['trail_active']:
+            headline = f"{p_side_cn} · 15mATR追踪已激活（已锁 {position['locked_points']:+.1f}点 · 回撤 {risk_state['current_trail_pullback_points']:.1f}点 · {q30_txt}）"
+            stage = 'HOLDING_TRAIL'
+        elif float(position['locked_points']) > 0:
+            rem_tr = max(0.0, 20.0 - mfe)
+            headline = f"{p_side_cn} · 已锁 +3.0点保本 · 距 20点激活ATR追踪还差 {rem_tr:.1f}点（当前浮盈 {fl:+.1f}点）"
+            stage = 'HOLDING_LOCKED'
+        else:
+            rem_be = max(0.0, 15.0 - mfe)
+            headline = f"{p_side_cn} · 最高浮盈 +{mfe:.1f}点 · 距 15点保本锁+3还差 {rem_be:.1f}点（{q30_txt}）"
+            stage = 'HOLDING_INIT'
+    else:
+        if matched == 5:
+            stage = 'ALIGNED'
+            headline = f"5/5 已全部共振（{side_cn}方向），等待下一次新共振脉冲或已处于顺势段"
+        elif matched == 4:
+            stage = 'NEAR_ENTRY'
+            headline = f"4/5 临近{side_cn}触发 · 仅差 {missing[0]}（下笔止损 {risk_state['planned_next_sl_points']:.1f}点）"
+        elif matched == 3:
+            stage = 'BUILDING'
+            headline = f"3/5 {side_cn}蓄势中 · 还差 {' + '.join(missing)}"
+        else:
+            stage = 'COUNTER_TREND'
+            headline = f"{matched}/5 当前小周期与 1H {side_cn}大势反向，策略自动拦截逆势单"
+
+    return {
+        'stage': stage,
+        'target_side': target_side,
+        'matched': matched,
+        'total': 5,
+        'headline': headline,
+        'items': items,
+    }
+
+
 def _resolve_window_start(period: str, window_days: int | None, min_ts: int, max_end: int) -> tuple[int, str, str]:
     if period in PERIOD_PRESETS:
         p = PERIOD_PRESETS[period]
@@ -1137,6 +1279,8 @@ class XauusdLiveService:
         candles = []
         for j in range(start_idx, end_idx):
             st = int(ind['state'][j])
+            dif_v = float(ind['dif'][j])
+            dea_v = float(ind['dea'][j])
             candles.append({
                 'time': int(ind['start'][j]),
                 'open': round(float(ind['open'][j]), 2),
@@ -1145,6 +1289,13 @@ class XauusdLiveService:
                 'close': round(float(ind['close'][j]), 2),
                 'q_state': 'BUY' if st == 1 else ('SELL' if st == -1 else 'NONE'),
                 'is_forming': False,
+                'qt_mid': _safe_round(ind['m'][j], 2),
+                'qt_upper': _safe_round(ind['upper'][j], 2),
+                'qt_lower': _safe_round(ind['lower'][j], 2),
+                'macd_dif': _safe_round(dif_v, 3),
+                'macd_dea': _safe_round(dea_v, 3),
+                'macd_hist': _safe_round(2.0 * (dif_v - dea_v), 3),
+                'atr': _safe_round(ind['atr'][j], 2),
             })
 
         live_tick = self._tick_feed.get_latest_tick()
@@ -1157,6 +1308,10 @@ class XauusdLiveService:
                 bundle['times'], bundle['ohlc'], tf_sec, last_end, last_q, live_ticks=live_ticks_tail
             )
             if forming is not None:
+                if candles:
+                    prev_c = candles[-1]
+                    for k_ind in ('qt_mid', 'qt_upper', 'qt_lower', 'macd_dif', 'macd_dea', 'macd_hist', 'atr'):
+                        forming[k_ind] = prev_c.get(k_ind)
                 candles.append(forming)
 
         chart_min_ts = candles[0]['time'] if candles else 0
@@ -1272,6 +1427,7 @@ class XauusdLiveService:
         )
         strategy_cards[0]['window_points'] = metrics_out['net_points']
         strategy_cards[0]['window_pnl'] = metrics_out['net_pnl']
+        proximity = _build_signal_proximity(bundle['indicators'], float(quote_out['mid']), pos_out, run['risk_state'])
 
         return {
             'meta': self._build_meta(bundle, live_tick),
@@ -1295,6 +1451,7 @@ class XauusdLiveService:
             'signal_matrix': bundle['signal_matrix'],
             'regime_states': bundle['regime_states'],
             'condition_checks': cond_checks,
+            'signal_proximity': proximity,
             'live_execution': {
                 'status': status,
                 'status_label': status_label,
@@ -1407,8 +1564,19 @@ class XauusdLiveService:
             forming = _build_forming_bar(
                 bundle['times'], bundle['ohlc'], tf_sec, int(ind['end'][-1]), last_q, live_ticks=live_ticks_tail
             )
+            if forming is not None:
+                dif_v = float(ind['dif'][-1])
+                dea_v = float(ind['dea'][-1])
+                forming['qt_mid'] = _safe_round(ind['m'][-1], 2)
+                forming['qt_upper'] = _safe_round(ind['upper'][-1], 2)
+                forming['qt_lower'] = _safe_round(ind['lower'][-1], 2)
+                forming['macd_dif'] = _safe_round(dif_v, 3)
+                forming['macd_dea'] = _safe_round(dea_v, 3)
+                forming['macd_hist'] = _safe_round(2.0 * (dif_v - dea_v), 3)
+                forming['atr'] = _safe_round(ind['atr'][-1], 2)
 
         meta = self._build_meta(bundle, live_tick)
+        proximity = _build_signal_proximity(bundle['indicators'], float(quote_out['mid']), pos_out, run['risk_state'])
         return {
             'meta': {
                 'updated_at_epoch': meta['updated_at_epoch'],
@@ -1429,6 +1597,7 @@ class XauusdLiveService:
                 'ret_pct': metrics_out['ret_pct'],
             },
             'forming_candle': forming,
+            'signal_proximity': proximity,
         }
 
     def _build_meta(self, bundle: dict[str, Any], live_tick: dict[str, Any] | None = None) -> dict[str, Any]:
