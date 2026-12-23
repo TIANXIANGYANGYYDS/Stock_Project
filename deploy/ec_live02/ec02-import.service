@@ -1,0 +1,11 @@
+[Unit]
+Description=EC Live02 durable market data
+After=ec02-desktop.service
+[Service]
+WorkingDirectory=%h/Agent_first/Stock_Project
+ExecStart=%h/miniconda3/envs/MyAgent/bin/python -B -m app.gold.worker
+UMask=0077
+Restart=always
+RestartSec=3
+[Install]
+WantedBy=default.target

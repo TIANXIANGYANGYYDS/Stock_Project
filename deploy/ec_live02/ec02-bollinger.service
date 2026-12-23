@@ -1,0 +1,16 @@
+[Unit]
+Description=EC Live02 XAUUSD M5 Bollinger signals (paper only)
+After=ec02-import.service
+Wants=ec02-import.service
+
+[Service]
+WorkingDirectory=%h/Agent_first/Stock_Project
+ExecStart=%h/miniconda3/envs/MyAgent/bin/python -B -m app.gold.signals --bollinger
+Environment=OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1
+UMask=0077
+Nice=5
+Restart=always
+RestartSec=4
+
+[Install]
+WantedBy=default.target

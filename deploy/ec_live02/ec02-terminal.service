@@ -1,0 +1,16 @@
+[Unit]
+Description=EC Live02 quotes-only MT4
+After=ec02-desktop.service
+Requires=ec02-desktop.service
+[Service]
+WorkingDirectory=%h/Agent_first/Stock_Project
+ExecStart=/bin/bash deploy/ec_live02/wine.sh C:/Live02/terminal.exe /portable C:/Live02/start.ini
+UMask=0077
+Restart=always
+RestartSec=20
+TimeoutStopSec=20
+KillMode=control-group
+StandardOutput=null
+StandardError=null
+[Install]
+WantedBy=default.target

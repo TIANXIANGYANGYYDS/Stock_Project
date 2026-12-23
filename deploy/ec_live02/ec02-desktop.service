@@ -1,0 +1,12 @@
+[Unit]
+Description=EC Live02 private desktop (Unix socket only)
+[Service]
+WorkingDirectory=%h/Agent_first/Stock_Project
+ExecStart=/bin/bash deploy/ec_live02/desktop.sh
+UMask=0077
+RestrictAddressFamilies=AF_UNIX AF_NETLINK
+NoNewPrivileges=true
+Restart=on-failure
+RestartSec=8
+[Install]
+WantedBy=default.target

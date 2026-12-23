@@ -1,0 +1,13 @@
+[Unit]
+Description=EC Live02 browser viewer via SSH Unix socket
+After=ec02-desktop.service
+Requires=ec02-desktop.service
+[Service]
+WorkingDirectory=%h/Agent_first/Stock_Project
+ExecStart=%h/miniconda3/envs/MyAgent/bin/python -B deploy/ec_live02/private_view.py
+UMask=0077
+RestrictAddressFamilies=AF_UNIX AF_NETLINK
+NoNewPrivileges=true
+Restart=no
+RuntimeMaxSec=30min
+RestartSec=5
